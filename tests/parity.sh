@@ -26,6 +26,11 @@ same -n -P 'struct (\w+) \*\1\b' mm
 same -n -U 'kmem_cache_alloc_node\([^)]*\n' mm
 same -n -l -v 'a' Documentation/admin-guide
 same -n kmem_cache_alloc_node mm include
+same -c -i the
+same -c -v e
+same -n 'copy_from_user|copy_to_user'
+same -n '[0-9]{10}'
+same -n 'a.*zq'
 same -n -r 'KMEM($0)' kmem_cache_alloc_node
 same -n -e kmem_cache_alloc_node -e kmem_cache_free_bulk
 same -n -F -e 'a->b' -e 'skb->len' net/ipv4

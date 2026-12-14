@@ -12,6 +12,7 @@ const DIR_LEN: usize = 16;
 pub const LIVE: u32 = 0;
 pub const DELETED: u32 = 1;
 pub const SKIPPED: u32 = 2;
+pub const SKIP_KEY: u32 = 0xFF_FFFF;
 
 #[derive(Clone, Debug)]
 pub struct Doc {
@@ -48,6 +49,10 @@ impl Builder {
             self.pairs[(t >> 16) as usize].push(((t as u64 & 0xFFFF) << 32) | id);
         }
         self.npairs += tris.len();
+        if doc.flag == SKIPPED {
+            self.pairs[(SKIP_KEY >> 16) as usize].push(((SKIP_KEY as u64 & 0xFFFF) << 32) | id);
+            self.npairs += 1;
+        }
         self.docs.push(doc);
     }
 

@@ -134,7 +134,7 @@ pub struct FindArgs {
 
 enum Word {
     Lit { needle: Vec<u8>, fold: bool, path: bool },
-    Re { re: regex::bytes::Regex, path: bool },
+    Re { re: crate::engine::Regex, path: bool },
 }
 
 fn fold_into(src: &[u8], dst: &mut Vec<u8>) {
@@ -154,7 +154,7 @@ pub fn find(a: FindArgs) -> Result<i32> {
         let path = a.full_path || w.contains('/');
         if a.regex {
             let fold = !w.chars().any(|c| c.is_uppercase());
-            let re = regex::bytes::RegexBuilder::new(w).case_insensitive(fold).build()?;
+            let re = crate::engine::Regex::new(w, crate::engine::Flags { ci: fold, ..Default::default() }).map_err(|e| anyhow::anyhow!("{e}"))?;
             words.push(Word::Re { re, path });
         } else {
             let fold = !w.chars().any(|c| c.is_uppercase());

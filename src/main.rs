@@ -1,4 +1,6 @@
 mod daemon;
+mod engine;
+mod grep;
 mod names;
 mod plan;
 mod replace;
@@ -108,7 +110,7 @@ struct IndexArgs {
     hidden: bool,
     #[arg(long)]
     no_ignore: bool,
-    #[arg(long, default_value_t = 16)]
+    #[arg(long, default_value_t = 256)]
     max_filesize_mb: u64,
     #[arg(long, help = "rebuild from scratch")]
     full: bool,

@@ -1,6 +1,6 @@
 use crate::scan::{fold, trigram};
 use crate::seg::Segment;
-use regex_syntax::hir::{Class, Hir, HirKind};
+use crate::engine::Node;
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -22,8 +22,8 @@ enum Info {
     Match(Query),
 }
 
-pub fn plan(hir: &Hir) -> Query {
-    simplify(to_query(analyze(hir)))
+pub fn plan(n: &Node) -> Query {
+    simplify(to_query(analyze(n)))
 }
 
 fn one(s: Vec<u8>) -> Set {
@@ -36,60 +36,55 @@ fn fold_all(b: &[u8]) -> Vec<u8> {
     b.iter().map(|&c| fold(c)).collect()
 }
 
-fn analyze(h: &Hir) -> Info {
-    match h.kind() {
-        HirKind::Empty | HirKind::Look(_) => Info::Exact(one(Vec::new())),
-        HirKind::Literal(lit) => Info::Exact(one(fold_all(&lit.0))),
-        HirKind::Class(c) => class(c),
-        HirKind::Capture(cap) => analyze(&cap.sub),
-        HirKind::Repetition(rep) => {
-            if rep.min == 0 {
-                Info::Match(Query::All)
-            } else if rep.min == 1 && rep.max == Some(1) {
-                analyze(&rep.sub)
-            } else {
-                Info::Match(to_query(analyze(&rep.sub)))
-            }
-        }
-        HirKind::Concat(subs) => concat(subs),
-        HirKind::Alternation(subs) => alternation(subs),
-    }
+fn char_bytes(c: u32) -> Option<Vec<u8>> {
+    let ch = char::from_u32(c)?;
+    let mut b = [0u8; 4];
+    Some(fold_all(ch.encode_utf8(&mut b).as_bytes()))
 }
 
-fn class(c: &Class) -> Info {
-    let mut set = Set::new();
-    match c {
-        Class::Unicode(u) => {
+fn analyze(n: &Node) -> Info {
+    match n {
+        Node::Empty | Node::Look(_) | Node::Around { .. } => Info::Exact(one(Vec::new())),
+        Node::Lit { c, ci } => {
+            let mut set = Set::new();
+            set.extend(char_bytes(*c as u32));
+            if *ci {
+                for &v in crate::engine::class::fold_variants(*c as u32) {
+                    set.extend(char_bytes(v));
+                }
+            }
+            Info::Exact(set)
+        }
+        Node::Class(r) => {
             let mut n = 0u32;
-            for r in u.ranges() {
-                n += r.end() as u32 - r.start() as u32 + 1;
+            for &(a, b) in r {
+                n += b - a + 1;
                 if n > MAX_CLASS {
                     return Info::Match(Query::All);
                 }
             }
-            for r in u.ranges() {
-                for ch in r.start()..=r.end() {
-                    let mut buf = [0u8; 4];
-                    set.insert(fold_all(ch.encode_utf8(&mut buf).as_bytes()));
+            let mut set = Set::new();
+            for &(a, b) in r {
+                for c in a..=b {
+                    set.extend(char_bytes(c));
                 }
+            }
+            Info::Exact(set)
+        }
+        Node::Any { .. } | Node::Backref { .. } => Info::Match(Query::All),
+        Node::Group { node, .. } => analyze(node),
+        Node::Repeat { node, min, max, .. } => {
+            if *min == 0 {
+                Info::Match(Query::All)
+            } else if *min == 1 && *max == Some(1) {
+                analyze(node)
+            } else {
+                Info::Match(to_query(analyze(node)))
             }
         }
-        Class::Bytes(b) => {
-            let mut n = 0u32;
-            for r in b.ranges() {
-                n += r.end() as u32 - r.start() as u32 + 1;
-                if n > MAX_CLASS {
-                    return Info::Match(Query::All);
-                }
-            }
-            for r in b.ranges() {
-                for c in r.start()..=r.end() {
-                    set.insert(vec![fold(c)]);
-                }
-            }
-        }
+        Node::Concat(subs) => concat(subs),
+        Node::Alt(subs) => alternation(subs),
     }
-    Info::Exact(set)
 }
 
 fn cross(a: &Set, b: &Set) -> Set {
@@ -104,7 +99,7 @@ fn cross(a: &Set, b: &Set) -> Set {
     out
 }
 
-fn concat(subs: &[Hir]) -> Info {
+fn concat(subs: &[Node]) -> Info {
     let mut cur = one(Vec::new());
     let mut parts = Vec::new();
     for s in subs {
@@ -132,7 +127,7 @@ fn concat(subs: &[Hir]) -> Info {
     }
 }
 
-fn alternation(subs: &[Hir]) -> Info {
+fn alternation(subs: &[Node]) -> Info {
     let infos: Vec<Info> = subs.iter().map(analyze).collect();
     let all_exact = infos.iter().all(|i| matches!(i, Info::Exact(_)));
     let total: usize = infos.iter().map(|i| if let Info::Exact(s) = i { s.len() } else { 0 }).sum();
@@ -319,11 +314,11 @@ impl fmt::Display for Query {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use regex_syntax::ParserBuilder;
+    use crate::engine::{Flags, Regex};
 
     fn p(re: &str, ci: bool) -> String {
-        let hir = ParserBuilder::new().case_insensitive(ci).build().parse(re).unwrap();
-        plan(&hir).to_string()
+        let r = Regex::new(re, Flags { ci, ..Default::default() }).unwrap();
+        plan(&r.ast).to_string()
     }
 
     #[test]

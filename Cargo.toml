@@ -18,25 +18,13 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-grep-matcher = "0.1"
-grep-printer = "0.2"
-grep-regex = "0.1"
-grep-searcher = "0.1"
 ignore = "0.4"
 memmap2 = "0.9"
 rayon = "1"
-regex-syntax = "0.8"
-termcolor = "1"
 memchr = "2"
-regex = "1"
 globset = "0.4"
 encoding_rs = "0.8"
-grep-pcre2 = { version = "0.1", optional = true }
 notify = "8"
-
-[features]
-default = ["pcre2"]
-pcre2 = ["dep:grep-pcre2"]
 
 [profile.release]
 lto = "fat"

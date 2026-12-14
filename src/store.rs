@@ -21,7 +21,7 @@ pub struct Config {
 
 impl Config {
     pub fn new(root: PathBuf) -> Config {
-        Config { root, hidden: false, no_ignore: false, max_filesize: 16 << 20 }
+        Config { root, hidden: false, no_ignore: false, max_filesize: 256 << 20 }
     }
 
     fn save(&self, dir: &Path) -> Result<()> {

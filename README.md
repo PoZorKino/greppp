@@ -1,6 +1,8 @@
 # greppp
 
-grep with an index. `gpp` keeps a trigram index of every text file under a folder, so a search only opens the few files that can match, then runs ripgrep's own engine on them. output is the same as `rg -n`.
+grep with an index. `gpp` keeps a trigram index of every text file under a folder, so a search only opens the few files that can match, then runs its own regex engine on them. output is the same as `rg -n`, `tests/parity.sh` checks that line for line.
+
+the matcher is greppp's own: regex parser, backtracking engine with a visited bitset (linear time, like RE2's BitState), literal prefilters, unicode tables generated from Unicode 16, searcher and printer. no ripgrep or regex crates.
 
 ```
 cd ~/code
@@ -17,7 +19,7 @@ gpp -i -w nullptr
 - `gpp daemon [dir...]` watches every indexed folder (or the ones given) and keeps the index live, edits show up in ~150 ms. the first `gpp` command starts it in the background by itself (`GPP_NO_DAEMON=1` turns that off)
 - `gpp list` shows indexed folders, their size and whether a daemon has them
 - `gpp forget [dir]` deletes the index covering a folder, `--all` for every one. indexing a folder removes indexes nested inside it, and indexing a folder that's already inside an index refreshes the outer one
-- search flags work like rg: `-i` `-S` `-F` `-w` `-P` (pcre2) `-U` (multiline) `-v` `-l` `-c` `-o` `-m NUM` `-A/-B/-C NUM` `-g GLOB` `-t/-T TYPE` `-n/-N` `--heading/--no-heading` `-q` `-r TEXT` `-e` `-f FILE` `-a` `-E ENCODING` `--pre CMD` `--sort path|modified` `--files` `--json` `--color`, several paths, a config file (`~/.config/gpp/config` or `$GPP_CONFIG_PATH`, one flag per line, `--no-config` skips it) at once, and `cmd | gpp pattern` reads stdin. plus `--fresh` and `--stats`. `tests/parity.sh` checks them against rg line for line
+- search flags work like rg: `-i` `-S` `-F` `-w` `-P` (lookarounds, backreferences) `-U` (multiline) `-v` `-l` `-c` `-o` `-m NUM` `-A/-B/-C NUM` `-g GLOB` `-t/-T TYPE` `-n/-N` `--heading/--no-heading` `-q` `-r TEXT` `-e` `-f FILE` `-a` `-E ENCODING` `--pre CMD` `--sort path|modified` `--files` `--json` `--color`, several paths, a config file (`~/.config/gpp/config` or `$GPP_CONFIG_PATH`, one flag per line, `--no-config` skips it) at once, and `cmd | gpp pattern` reads stdin. plus `--fresh` and `--stats`. `tests/parity.sh` checks them against rg line for line
 
 without a daemon, `--fresh` does a quick stat scan first (~0.2 s on 40k files) so results are never stale.
 
@@ -66,7 +68,7 @@ systemctl --user enable --now gpp-daemon
 
 ## windows
 
-builds for windows (`--no-default-features` drops pcre2 if you have no C compiler). on NTFS, `gpp index`, `--fresh` and daemon start read the USN change journal from where the last run left off, so they only look at files that changed instead of re-stat'ing the whole tree. it falls back to a full scan when the journal isn't readable or was reset. this part is new and hasn't been run on real windows yet, reports welcome.
+builds for windows with plain `cargo install`, there's no C code. on NTFS, `gpp index`, `--fresh` and daemon start read the USN change journal from where the last run left off, so they only look at files that changed instead of re-stat'ing the whole tree. if the drive has no change journal yet, gpp turns one on (needs admin, like Everything does). it falls back to a full scan when the journal can't be read or was reset, `GPP_DEBUG=1` says why. CI runs this on github's windows runners.
 
 ## numbers
 
@@ -152,7 +154,9 @@ daemon, 14k file tree: single edit visible in 140 ms, 5000 new files in 450 ms, 
 - the binary is called `gpp`, which clashes with the unrelated `gpp` preprocessor package on some distros
 - the index lives in `~/.cache/gpp` and takes about 10% of the text size, indexing peaks around 400 MB of RAM (`--mem-mb` changes it)
 - windows: the USN journal path runs in CI on github's windows runners, still few real-world reports. macOS builds and passes tests but has had little real use
-- sparse n-grams (better plans for regexes like `\w+Foo`) aren't done
+- giant generated files (like the 5-16 MB AMD register headers in linux) contain almost every 3-letter combination, so they're candidates for most queries. sparse n-grams would fix that and aren't done yet
+- the regex engine is a backtracker: full scans with no literal to look for (`-v`, `[0-9]{10}`) run about 1-2x rg's time instead of faster. indexed searches don't notice
+- unicode: `\w`, `\d`, `\p{L}`-style general categories and case folding come from Unicode 16 tables. script classes like `\p{Greek}` aren't supported. `-P` supports lookarounds and backreferences, not the rest of PCRE (no recursion, no atomic groups beyond `(?>...)` as a plain group)
 
 ## license
 

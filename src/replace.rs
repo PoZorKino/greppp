@@ -4,9 +4,8 @@ use crate::search::{background_index, has_upper, indexed_candidates, walk_files,
 use crate::store::{self, Store};
 use anyhow::{Context, Result};
 use clap::Parser;
-use grep_matcher::{Captures, Matcher};
+use crate::engine::{Flags, Regex};
 use rayon::prelude::*;
-use regex_syntax::ParserBuilder;
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -50,36 +49,11 @@ pub struct ReplaceArgs {
 
 pub fn run(a: ReplaceArgs) -> Result<i32> {
     let ci = a.ignore_case || (a.smart_case && !has_upper(&a.pattern));
-    let pattern = if a.fixed_strings { regex_syntax::escape(&a.pattern) } else { a.pattern.clone() };
-    let query = match ParserBuilder::new().case_insensitive(ci).build().parse(&pattern) {
-        Ok(h) => plan(&h),
-        Err(_) if a.pcre2 => Query::All,
-        Err(e) => return Err(e.into()),
-    };
-    if a.pcre2 {
-        #[cfg(feature = "pcre2")]
-        {
-            let m = grep_pcre2::RegexMatcherBuilder::new()
-                .caseless(ci)
-                .word(a.word_regexp)
-                .multi_line(true)
-                .utf(true)
-                .ucp(true)
-                .jit_if_available(true)
-                .build(&pattern)?;
-            return go(&a, &query, m);
-        }
-        #[cfg(not(feature = "pcre2"))]
-        anyhow::bail!("this build has no PCRE2 support (built without the pcre2 feature)");
-    }
-    {
-        let m = grep_regex::RegexMatcherBuilder::new()
-            .case_insensitive(ci)
-            .word(a.word_regexp)
-            .multi_line(true)
-            .build(&pattern)?;
-        go(&a, &query, m)
-    }
+    let pattern = if a.fixed_strings { crate::engine::escape(&a.pattern) } else { a.pattern.clone() };
+    let re = Regex::new(&pattern, Flags { ci, word: a.word_regexp, pcre: a.pcre2, multiline: a.multiline })
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let query = plan(&re.ast);
+    go(&a, &query, re)
 }
 
 struct Change {
@@ -88,23 +62,35 @@ struct Change {
     lines: Vec<(usize, Vec<u8>, Vec<u8>)>,
 }
 
-fn replace_in<M: Matcher>(m: &M, hay: &[u8], rep: &[u8], literal: bool, dst: &mut Vec<u8>) -> usize {
-    let Ok(mut caps) = m.new_captures() else { return 0 };
+fn replace_in(m: &Regex, hay: &[u8], rep: &[u8], literal: bool, dst: &mut Vec<u8>) -> usize {
+    let mut caps = vec![None; m.slots()];
     let mut n = 0;
-    let _ = m.replace_with_captures(hay, &mut caps, dst, |caps, dst| {
-        n += 1;
+    let mut pos = 0;
+    let mut last = 0;
+    while pos <= hay.len() {
+        for c in caps.iter_mut() {
+            *c = None;
+        }
+        if !m.captures_at(hay, pos, &mut caps) {
+            break;
+        }
+        let (s, e) = (caps[0].unwrap(), caps[1].unwrap());
+        dst.extend_from_slice(&hay[last..s]);
         if literal {
             dst.extend_from_slice(rep);
         } else {
-            caps.interpolate(|name| m.capture_index(name), hay, rep, dst);
+            m.interpolate(&caps, hay, rep, dst);
         }
-        true
-    });
+        n += 1;
+        last = e;
+        pos = if e > s { e } else { e + 1 };
+    }
+    dst.extend_from_slice(&hay[last.min(hay.len())..]);
     n
 }
 
-fn rewrite<M: Matcher>(m: &M, data: &[u8], rep: &[u8], literal: bool, multiline: bool) -> Option<(Vec<u8>, Change)> {
-    if data[..data.len().min(BINARY_PROBE)].contains(&0) || !m.is_match(data).unwrap_or(false) {
+fn rewrite(m: &Regex, data: &[u8], rep: &[u8], literal: bool, multiline: bool) -> Option<(Vec<u8>, Change)> {
+    if data[..data.len().min(BINARY_PROBE)].contains(&0) || !m.is_match(data) {
         return None;
     }
     let mut out = Vec::with_capacity(data.len() + data.len() / 8);
@@ -177,7 +163,7 @@ fn write_in_place(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn go<M: Matcher + Sync>(a: &ReplaceArgs, query: &Query, m: M) -> Result<i32> {
+fn go(a: &ReplaceArgs, query: &Query, m: Regex) -> Result<i32> {
     let t0 = Instant::now();
     let filter = Filter::new(&a.glob, &a.types, &a.types_not)?;
     let paths = if a.paths.is_empty() { vec![PathBuf::from(".")] } else { a.paths.clone() };
@@ -191,7 +177,7 @@ fn go<M: Matcher + Sync>(a: &ReplaceArgs, query: &Query, m: M) -> Result<i32> {
         match store::find(&target) {
             Some(root) => {
                 let st = Store::open_root(&root)?;
-                files.extend(indexed_candidates(&st, query, &target, false).into_iter().filter(|p| filter.allows(p)));
+                files.extend(indexed_candidates(&st, query, &target, true).into_iter().filter(|p| filter.allows(p)));
             }
             None => {
                 eprintln!("gpp: {}", background_index(&target));
