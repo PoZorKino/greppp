@@ -32,11 +32,12 @@ pub const BUCKETS: usize = 256;
 pub struct Builder {
     pub docs: Vec<Doc>,
     pub pairs: Vec<Vec<u64>>,
+    pub npairs: usize,
 }
 
 impl Default for Builder {
     fn default() -> Self {
-        Builder { docs: Vec::new(), pairs: (0..BUCKETS).map(|_| Vec::new()).collect() }
+        Builder { docs: Vec::new(), pairs: (0..BUCKETS).map(|_| Vec::new()).collect(), npairs: 0 }
     }
 }
 
@@ -46,6 +47,7 @@ impl Builder {
         for &t in tris {
             self.pairs[(t >> 16) as usize].push(((t as u64 & 0xFFFF) << 32) | id);
         }
+        self.npairs += tris.len();
         self.docs.push(doc);
     }
 
@@ -57,10 +59,16 @@ impl Builder {
     #[inline]
     pub fn push_tri(&mut self, t: u32, id: u64) {
         self.pairs[(t >> 16) as usize].push(((t as u64 & 0xFFFF) << 32) | id);
+        self.npairs += 1;
+    }
+
+    pub fn mem_bytes(&self) -> usize {
+        self.npairs * 16 + self.docs.len() * 96
     }
 
     pub fn absorb(&mut self, mut other: Builder) {
         let off = self.docs.len() as u64;
+        self.npairs += other.npairs;
         self.docs.append(&mut other.docs);
         for (mine, theirs) in self.pairs.iter_mut().zip(other.pairs) {
             if mine.is_empty() && off == 0 {
@@ -78,7 +86,7 @@ pub struct WriteStats {
     pub postings: u64,
 }
 
-struct Encoded {
+pub struct Encoded {
     dir: Vec<(u32, u32, u64)>,
     blob: Vec<u8>,
     postings: u64,
@@ -133,15 +141,15 @@ pub fn write_builders(path: &Path, parts: &mut [Builder]) -> Result<WriteStats> 
     let encoded: Vec<Encoded> = by_bucket
         .into_par_iter()
         .enumerate()
-        .map(|(b, lists)| {
+        .map(|(b, mut lists)| {
+            if lists.len() == 1 && lists[0].1 == 0 {
+                let (v, _) = lists.pop().unwrap();
+                return encode_bucket(b, v);
+            }
             let total = lists.iter().map(|l| l.0.len()).sum();
             let mut v: Vec<u64> = Vec::with_capacity(total);
             for (l, off) in lists {
-                if off == 0 {
-                    v.extend_from_slice(&l);
-                } else {
-                    v.extend(l.into_iter().map(|p| p + off));
-                }
+                v.extend(l.into_iter().map(|p| p + off));
             }
             encode_bucket(b, v)
         })
@@ -150,11 +158,11 @@ pub fn write_builders(path: &Path, parts: &mut [Builder]) -> Result<WriteStats> 
     write_encoded(path, &docs, encoded)
 }
 
-pub fn write(path: &Path, docs: &[&Doc], postings: impl Iterator<Item = (u32, Vec<u32>)>) -> Result<WriteStats> {
+pub fn encode_lists(items: impl Iterator<Item = (u32, Vec<u32>)>) -> Encoded {
     let mut dir = Vec::new();
     let mut blob = Vec::new();
     let mut total = 0u64;
-    for (t, ids) in postings {
+    for (t, ids) in items {
         if ids.is_empty() {
             continue;
         }
@@ -167,10 +175,10 @@ pub fn write(path: &Path, docs: &[&Doc], postings: impl Iterator<Item = (u32, Ve
         dir.push((t, ids.len() as u32, off));
         total += ids.len() as u64;
     }
-    write_encoded(path, docs, vec![Encoded { dir, blob, postings: total }])
+    Encoded { dir, blob, postings: total }
 }
 
-fn write_encoded(path: &Path, docs: &[&Doc], chunks: Vec<Encoded>) -> Result<WriteStats> {
+pub fn write_encoded(path: &Path, docs: &[&Doc], chunks: impl IntoIterator<Item = Encoded>) -> Result<WriteStats> {
     let mut doc_tab = Vec::with_capacity(docs.len() * DOC_LEN);
     let mut strs = Vec::new();
     for d in docs {
@@ -274,6 +282,10 @@ impl Segment {
         }
     }
 
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
     pub fn trigram_at(&self, i: usize) -> u32 {
         self.u32_at(self.dir_off + i * DIR_LEN)
     }
@@ -300,9 +312,35 @@ impl Segment {
         self.find(tri).map(|f| f.0).unwrap_or(0)
     }
 
+    pub fn lower_bound(&self, tri: u32) -> usize {
+        let (mut lo, mut hi) = (0usize, self.ntri);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.trigram_at(mid) < tri {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    pub fn postings_at(&self, i: usize, out: &mut Vec<u32>) {
+        let at = self.dir_off + i * DIR_LEN;
+        let n = self.u32_at(at + 4) as usize;
+        let off = self.u64_at(at + 8) as usize;
+        self.decode(n, off, out);
+    }
+
     pub fn postings(&self, tri: u32) -> Vec<u32> {
         let Some((n, off)) = self.find(tri) else { return Vec::new() };
         let mut out = Vec::with_capacity(n);
+        self.decode(n, off, &mut out);
+        out
+    }
+
+    fn decode(&self, n: usize, off: usize, out: &mut Vec<u32>) {
+        out.reserve(n);
         let data = &self.map[self.post_off + off..];
         let mut pos = 0;
         let mut prev = 0u32;
@@ -321,6 +359,5 @@ impl Segment {
             prev += v;
             out.push(prev);
         }
-        out
     }
 }

@@ -29,23 +29,35 @@ pub fn run(args: SearchArgs) -> Result<i32> {
     let t0 = Instant::now();
     let target = args.path.clone().unwrap_or_else(|| PathBuf::from("."));
     let target = target.canonicalize().with_context(|| format!("can't open {}", target.display()))?;
-    let root = store::find(&target)
-        .ok_or_else(|| anyhow!("no index covers {}\nrun: gpp index <dir>", target.display()))?;
+    let root = match store::find(&target) {
+        Some(r) => r,
+        None => auto_index(&target)?,
+    };
     let mut st = Store::open_root(&root)?;
 
     let mut fresh_note = String::new();
     if args.fresh {
         let d = st.reconcile()?;
         fresh_note = format!("fresh  +{} ~{} -{} in {:.1} ms\n", d.added, d.changed, d.removed, d.secs * 1000.0);
-    } else if std::io::stderr().is_terminal() && !st.daemon_running() {
+    } else if std::io::stderr().is_terminal() && st.age() > Duration::from_secs(60) && !st.daemon_running() {
         eprintln!(
             "gpp: no daemon running, index is {} old. run `gpp daemon` or pass --fresh",
             ago(st.age())
         );
     }
 
-    let pattern = if args.fixed_strings { regex_syntax::escape(&args.pattern) } else { args.pattern.clone() };
-    let hir = ParserBuilder::new().case_insensitive(args.ignore_case).build().parse(&pattern)?;
+    let parse = |p: &str| ParserBuilder::new().case_insensitive(args.ignore_case).build().parse(p);
+    let mut pattern = if args.fixed_strings { regex_syntax::escape(&args.pattern) } else { args.pattern.clone() };
+    let hir = match parse(&pattern) {
+        Ok(h) => h,
+        Err(e) => {
+            let literal = regex_syntax::escape(&args.pattern);
+            let Ok(h) = parse(&literal) else { return Err(e.into()) };
+            eprintln!("gpp: not a valid regex, searching it as plain text (-F)");
+            pattern = literal;
+            h
+        }
+    };
     let query = plan(&hir);
 
     let sub = target.strip_prefix(&st.cfg.root).unwrap_or(Path::new("")).to_string_lossy().replace('\\', "/");
@@ -123,6 +135,21 @@ pub fn run(args: SearchArgs) -> Result<i32> {
         );
     }
     Ok(if hits > 0 { 0 } else { 1 })
+}
+
+fn auto_index(target: &Path) -> Result<PathBuf> {
+    let dir = if target.is_dir() { target.to_path_buf() } else { target.parent().unwrap_or(target).to_path_buf() };
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+    if dir.parent().is_none() || home.as_deref() == Some(dir.as_path()) {
+        return Err(anyhow!(
+            "no index covers {0}, and it's too big to index on the fly\nrun `gpp index {0}` if you really want that",
+            dir.display()
+        ));
+    }
+    eprint!("gpp: indexing {} first... ", dir.display());
+    let (_, r) = Store::build(store::Config::new(dir.clone()), store::DEFAULT_MEM_MB << 20)?;
+    eprintln!("{} files in {:.2}s", r.files, r.secs);
+    Ok(dir)
 }
 
 fn search_one<W: WriteColor>(w: W, m: &RegexMatcher, full: &Path, shown: &Path, files_only: bool) -> (W, bool) {

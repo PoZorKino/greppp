@@ -4,7 +4,12 @@ use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use rayon::prelude::*;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
+
+pub const DEFAULT_MEM_MB: usize = 768;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
@@ -94,7 +99,28 @@ pub struct Delta {
     pub secs: f64,
 }
 
+#[derive(Default)]
+struct Counts {
+    files: AtomicUsize,
+    skipped: AtomicUsize,
+    bytes: AtomicU64,
+}
+
+impl Counts {
+    fn add(&self, b: &Builder) {
+        for d in &b.docs {
+            if d.flag == seg::LIVE {
+                self.files.fetch_add(1, Ordering::Relaxed);
+                self.bytes.fetch_add(d.size, Ordering::Relaxed);
+            } else {
+                self.skipped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 pub struct BuildReport {
+    pub parts: usize,
     pub files: usize,
     pub skipped: usize,
     pub bytes: u64,
@@ -133,6 +159,10 @@ fn load_segs(dir: &Path) -> Result<Vec<Segment>> {
 }
 
 fn next_name(dir: &Path) -> String {
+    format!("seg-{:010}.gpp", next_num(dir))
+}
+
+fn next_num(dir: &Path) -> u64 {
     let max = std::fs::read_dir(dir)
         .map(|rd| {
             rd.flatten()
@@ -144,7 +174,7 @@ fn next_name(dir: &Path) -> String {
                 .unwrap_or(0)
         })
         .unwrap_or(0);
-    format!("seg-{:010}.gpp", max + 1)
+    max + 1
 }
 
 fn lock_file(path: &Path) -> Result<File> {
@@ -162,7 +192,7 @@ impl Store {
         Store::open(&store_dir(root))
     }
 
-    pub fn build(cfg: Config) -> Result<(Store, BuildReport)> {
+    pub fn build(cfg: Config, mem_budget: usize) -> Result<(Store, BuildReport)> {
         let start = Instant::now();
         if !cfg.root.is_dir() {
             bail!("{} is not a directory", cfg.root.display());
@@ -171,26 +201,57 @@ impl Store {
         std::fs::create_dir_all(&dir)?;
         let lock = lock_file(&dir.join("write.lock"))?;
         lock.lock()?;
-        let mut parts = scan::full(&cfg);
-        let mut files = 0;
-        let mut skipped = 0;
-        let mut bytes = 0;
-        for d in parts.iter().flat_map(|p| p.docs.iter()) {
-            if d.flag == seg::LIVE {
-                files += 1;
-                bytes += d.size;
-            } else {
-                skipped += 1;
+
+        let first = next_num(&dir);
+        let seq = AtomicU64::new(first);
+        let names: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let failed: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+        let counts = Counts::default();
+        let write_part = |mut b: Builder| {
+            counts.add(&b);
+            let name = format!("seg-{:010}.gpp", seq.fetch_add(1, Ordering::Relaxed));
+            match seg::write_builders(&dir.join(&name), std::slice::from_mut(&mut b)) {
+                Ok(_) => names.lock().unwrap().push(name),
+                Err(e) => *failed.lock().unwrap() = Some(e),
             }
+        };
+        let rest = scan::full(&cfg, mem_budget, &write_part);
+        let mut tail = Builder::default();
+        for b in rest {
+            tail.absorb(b);
         }
-        let name = next_name(&dir);
-        let write = seg::write_builders(&dir.join(&name), &mut parts)?;
+        if !tail.docs.is_empty() || names.lock().unwrap().is_empty() {
+            write_part(tail);
+        }
+        if let Some(e) = failed.lock().unwrap().take() {
+            return Err(e);
+        }
+        let mut names = names.into_inner().unwrap();
+        names.sort();
+        let parts = names.len();
+
         cfg.save(&dir)?;
-        write_manifest(&dir, &[name])?;
+        write_manifest(&dir, &names)?;
         let mut store = Store { dir, cfg, segs: Vec::new() };
         store.reload()?;
+        let write = if parts > 1 {
+            store.merge_locked()?
+        } else {
+            let s = &store.segs[0];
+            seg::WriteStats { bytes: s.len() as u64, trigrams: s.ntri, postings: 0 }
+        };
         store.gc();
-        Ok((store, BuildReport { files, skipped, bytes, write, secs: start.elapsed().as_secs_f64() }))
+        Ok((
+            store,
+            BuildReport {
+                files: counts.files.load(Ordering::Relaxed),
+                skipped: counts.skipped.load(Ordering::Relaxed),
+                bytes: counts.bytes.load(Ordering::Relaxed),
+                parts,
+                write,
+                secs: start.elapsed().as_secs_f64(),
+            },
+        ))
     }
 
     pub fn reload(&mut self) -> Result<()> {
@@ -273,11 +334,8 @@ impl Store {
         self.segs.len() > 8 || delta > (base / 10).max(2000)
     }
 
-    fn merge_locked(&mut self) -> Result<()> {
+    fn merge_locked(&mut self) -> Result<seg::WriteStats> {
         let n = self.segs.len();
-        if n < 2 {
-            return Ok(());
-        }
         let mut keep: Vec<Vec<bool>> = vec![Vec::new(); n];
         let mut shadow: HashSet<String> = HashSet::new();
         for si in (0..n).rev() {
@@ -314,25 +372,39 @@ impl Store {
         tris.dedup();
         let segs = &self.segs;
         let maps = &maps;
-        let postings = tris.into_iter().map(move |t| {
-            let mut v = Vec::new();
-            for (si, s) in segs.iter().enumerate() {
-                for id in s.postings(t) {
-                    let m = maps[si][id as usize];
-                    if m != u32::MAX {
-                        v.push(m);
+        let encode = |ts: &[u32]| {
+            let mut cur: Vec<usize> = segs.iter().map(|s| s.lower_bound(ts[0])).collect();
+            let mut raw = Vec::new();
+            seg::encode_lists(ts.iter().map(|&t| {
+                let mut v = Vec::new();
+                for (si, s) in segs.iter().enumerate() {
+                    let c = &mut cur[si];
+                    while *c < s.ntri && s.trigram_at(*c) < t {
+                        *c += 1;
+                    }
+                    if *c < s.ntri && s.trigram_at(*c) == t {
+                        raw.clear();
+                        s.postings_at(*c, &mut raw);
+                        for &id in &raw {
+                            let m = maps[si][id as usize];
+                            if m != u32::MAX {
+                                v.push(m);
+                            }
+                        }
                     }
                 }
-            }
-            (t, v)
-        });
+                (t, v)
+            }))
+        };
+        let batch = 2048 * rayon::current_num_threads().max(1) * 2;
+        let chunks = tris.chunks(batch).flat_map(|big| big.par_chunks(2048).map(encode).collect::<Vec<_>>());
 
         let name = next_name(&self.dir);
         let refs: Vec<&Doc> = docs.iter().collect();
-        seg::write(&self.dir.join(&name), &refs, postings)?;
+        let stats = seg::write_encoded(&self.dir.join(&name), &refs, chunks)?;
         write_manifest(&self.dir, &[name])?;
         self.reload()?;
-        Ok(())
+        Ok(stats)
     }
 
     fn gc(&self) {

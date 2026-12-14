@@ -5,6 +5,7 @@ use rayon::prelude::*;
 use std::fs::{File, Metadata};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
@@ -136,23 +137,39 @@ impl<T: Default> Drop for Collector<T> {
     }
 }
 
-pub fn full(cfg: &Config) -> Vec<Builder> {
+pub fn full<F>(cfg: &Config, budget: usize, flush: &F) -> Vec<Builder>
+where
+    F: Fn(Builder) + Sync,
+{
     let out = Arc::new(Mutex::new(Vec::new()));
     let max = cfg.max_filesize;
+    let used = AtomicUsize::new(0);
+    let nthreads = threads().max(1);
+    let budget = budget.saturating_sub(nthreads * (6 << 20)).max(budget / 4);
     walk_builder(cfg, &cfg.root).build_parallel().run(|| {
-        let mut col = Collector { item: Builder::default(), out: out.clone() };
-        let mut set = TriSet::new();
-        let mut buf = Vec::new();
-        let root = cfg.root.clone();
-        Box::new(move |e| {
-            let Ok(e) = e else { return WalkState::Continue };
-            if !e.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                return WalkState::Continue;
-            }
-            read_into(&mut col.item, &root, e.path(), max, &mut set, &mut buf);
-            WalkState::Continue
-        })
-    });
+            let mut col = Collector { item: Builder::default(), out: out.clone() };
+            let mut set = TriSet::new();
+            let mut buf = Vec::new();
+            let mut mine = 0usize;
+            let root = cfg.root.clone();
+            let used = &used;
+            Box::new(move |e| {
+                let Ok(e) = e else { return WalkState::Continue };
+                if !e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    return WalkState::Continue;
+                }
+                read_into(&mut col.item, &root, e.path(), max, &mut set, &mut buf);
+                let now = col.item.mem_bytes();
+                let total = used.fetch_add(now - mine, Ordering::Relaxed) + now - mine;
+                mine = now;
+                if total > budget && mine >= budget / nthreads {
+                    flush(std::mem::take(&mut col.item));
+                    used.fetch_sub(mine, Ordering::Relaxed);
+                    mine = 0;
+                }
+                WalkState::Continue
+            })
+        });
     let mut v = out.lock().unwrap();
     std::mem::take(&mut *v).into_iter().filter(|b| !b.docs.is_empty()).collect()
 }

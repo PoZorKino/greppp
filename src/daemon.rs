@@ -208,7 +208,7 @@ pub fn run(dirs: Vec<PathBuf>) -> Result<i32> {
             let sd = store::store_dir(&root);
             if !sd.join("MANIFEST").is_file() {
                 eprintln!("indexing {}", root.display());
-                Store::build(Config::new(root))?;
+                Store::build(Config::new(root), store::DEFAULT_MEM_MB << 20)?;
             }
             store_dirs.push(sd);
         }

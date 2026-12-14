@@ -39,6 +39,7 @@ pub struct SearchArgs {
 #[derive(Parser)]
 #[command(name = "gpp index", about = "build or refresh the index for a folder")]
 struct IndexArgs {
+    #[arg(default_value = ".")]
     dir: PathBuf,
     #[arg(long)]
     hidden: bool,
@@ -48,6 +49,8 @@ struct IndexArgs {
     max_filesize_mb: u64,
     #[arg(long, help = "rebuild from scratch")]
     full: bool,
+    #[arg(long, default_value_t = store::DEFAULT_MEM_MB, help = "RAM budget while indexing, in MB")]
+    mem_mb: usize,
 }
 
 #[derive(Parser)]
@@ -76,12 +79,13 @@ fn index_cmd(a: IndexArgs) -> anyhow::Result<i32> {
             }
         }
     }
-    let (_, r) = Store::build(cfg)?;
+    let (_, r) = Store::build(cfg, a.mem_mb << 20)?;
     eprintln!(
-        "indexed {} files ({:.1} MB) in {:.2}s, skipped {} binary/large\nindex {:.1} MB ({:.0}% of text), {} trigrams, {} postings\nrun `gpp daemon` to keep it live",
+        "indexed {} files ({:.1} MB) in {:.2}s ({} parts), skipped {} binary/large\nindex {:.1} MB ({:.0}% of text), {} trigrams, {} postings\nrun `gpp daemon` to keep it live",
         r.files,
         r.bytes as f64 / 1048576.0,
         r.secs,
+        r.parts,
         r.skipped,
         r.write.bytes as f64 / 1048576.0,
         r.write.bytes as f64 * 100.0 / r.bytes.max(1) as f64,
