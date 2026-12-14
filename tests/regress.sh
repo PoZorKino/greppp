@@ -51,6 +51,13 @@ same "word boundary after a match" "printf 'foofoo foo\n' | $G -r '<\$1>' '\\b(f
 same "non-boundary after a match" "printf 'afoofoo\n' | $G -o '\\Bfoo'" "printf 'foo\nfoo\n'"
 same "anchor after a match" "printf 'aaa\n' | $G -o '^a'" "printf 'a\n'"
 same "binary byte matching" "printf '\\377abc\\000abc\n' | $G -a -o 'abc'" "printf 'abc\nabc\n'"
+same "fixed alternatives with punctuation" "printf 'a[i]\nai\nx|y\nx\n' | $G -F -e 'a[i]' -e 'x|y'" "printf 'a[i]\nx|y\n'"
+same "inline case flag with capture" "printf 'AbC abc\n' | $G -o -r '\$1' '(?i)(abc)'" "printf 'AbC\nabc\n'"
+same "bounded class skips short runs" "printf '12345\n67890\nx1234567890\n12345678901' | $G -n -o '[0-9]{10}'" "printf '3:1234567890\n4:1234567890\n'"
+same "optional class can match empty lines" "printf 'a\n\nb\n' | $G -c '[0-9]{0,3}'" "echo 3"
+same "invert with rejected candidates" "printf 'skip\n12x\n12\nno\n' | $G -v -m2 '^[0-9]{2}$'" "printf 'skip\n12x\n'"
+printf 'first\n1234\n\nmiddle\n5678\nlast' > runs.txt
+same "replacement retains skipped lines and final byte" "$G replace '[0-9]{4}' X runs.txt >/dev/null && cat runs.txt" "printf 'first\nX\n\nmiddle\nX\nlast'"
 same "TRE leftmost longest" "printf 'abc\n' | $G -o 'a|abc'" "printf 'abc\n'"
 same "TRE approximate match in index" "$G -c '(pim){~1}' t | cut -d: -f2" "echo 1"
 same "numbered captures" "printf 'ab a\n' | $G -r '\$2:\$1' '(a)(b)?'" "printf 'b:a :a\n'"

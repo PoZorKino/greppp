@@ -47,8 +47,8 @@ pub struct ReplaceArgs {
 
 pub fn run(a: ReplaceArgs) -> Result<i32> {
     let ci = a.ignore_case || (a.smart_case && !has_upper(&a.pattern));
-    let pattern = if a.fixed_strings { crate::engine::escape(&a.pattern) } else { a.pattern.clone() };
-    let re = Regex::new(&pattern, Flags { ci, word: a.word_regexp, multiline: a.multiline })
+    let flags = Flags { ci, word: a.word_regexp, multiline: a.multiline };
+    let re = Regex::from_patterns(std::slice::from_ref(&a.pattern), a.fixed_strings, flags)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let query = plan(&re);
     go(&a, &query, re)
@@ -85,7 +85,7 @@ fn replace_in(m: &Regex, hay: &[u8], rep: &[u8], literal: bool, dst: &mut Vec<u8
 }
 
 fn rewrite(m: &Regex, data: &[u8], rep: &[u8], literal: bool, multiline: bool) -> Option<(Vec<u8>, Change)> {
-    if data[..data.len().min(BINARY_PROBE)].contains(&0) || m.find_literal(data, 0) == Some(usize::MAX) {
+    if data[..data.len().min(BINARY_PROBE)].contains(&0) {
         return None;
     }
     let mut out = Vec::with_capacity(data.len() + data.len() / 8);
@@ -94,22 +94,26 @@ fn rewrite(m: &Regex, data: &[u8], rep: &[u8], literal: bool, multiline: bool) -
         change.count = replace_in(m, data, rep, literal, &mut out);
     } else {
         let mut line_buf = Vec::new();
-        for (i, line) in data.split_inclusive(|&b| b == b'\n').enumerate() {
-            let (body, nl) = match line.last() {
-                Some(b'\n') => (&line[..line.len() - 1], &b"\n"[..]),
-                _ => (line, &b""[..]),
-            };
+        let mut copied = 0;
+        let mut line_number = 1;
+        for (start, end) in m.candidate_lines(data) {
+            let body = &data[start..end];
             line_buf.clear();
             let n = replace_in(m, body, rep, literal, &mut line_buf);
             if n > 0 && line_buf != body {
+                let unchanged = &data[copied..start];
+                line_number += memchr::memchr_iter(b'\n', unchanged).count();
                 change.count += n;
-                change.lines.push((i + 1, body.to_vec(), line_buf.clone()));
+                change.lines.push((line_number, body.to_vec(), line_buf.clone()));
+                out.extend_from_slice(unchanged);
                 out.extend_from_slice(&line_buf);
-            } else {
-                out.extend_from_slice(body);
+                copied = end;
             }
-            out.extend_from_slice(nl);
         }
+        if change.count == 0 {
+            return None;
+        }
+        out.extend_from_slice(&data[copied..]);
     }
     if out == data {
         return None;

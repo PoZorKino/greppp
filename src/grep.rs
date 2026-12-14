@@ -168,39 +168,22 @@ fn matched_lines(o: &Opts, re: &Regex, d: &[u8]) -> Vec<Hit> {
         }
         return out;
     }
-    if !o.invert && re.has_literal() {
-        let mut scan = re.lit_scan().unwrap();
-        let mut pos = 0;
-        while pos < d.len() {
-            let Some(i) = scan.next_at(d, pos) else { break };
-            let ls = line_start(d, i);
-            let le = line_end(d, i);
-            if re.find_at(&d[ls..le], 0).is_some() {
-                out.push(Hit { start: ls, end: le });
-                if out.len() as u64 >= limit {
-                    break;
-                }
-            }
-            pos = le + 1;
-        }
-        return out;
+    let matches = re.candidate_lines(d)
+        .filter(|&(start, end)| re.matches_candidate(&d[start..end]));
+    if !o.invert {
+        return matches.take(limit as usize).map(|(start, end)| Hit { start, end }).collect();
     }
     let mut at = 0;
-    while at < d.len() {
-        let le = line_end(d, at);
-        let line = &d[at..le];
-        let hit = if re.has_literal() && re.find_literal(line, 0) == Some(usize::MAX) {
-            false
-        } else {
-            re.find_at(line, 0).is_some()
-        };
-        if hit != o.invert {
+    for (start, end) in matches.chain(std::iter::once((d.len(), d.len()))) {
+        while at < start {
+            let le = line_end(d, at);
             out.push(Hit { start: at, end: le });
             if out.len() as u64 >= limit {
-                break;
+                return out;
             }
+            at = le + 1;
         }
-        at = le + 1;
+        at = end + 1;
     }
     out
 }

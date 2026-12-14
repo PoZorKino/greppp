@@ -316,6 +316,19 @@ mod tests {
     fn case_folds() {
         assert_eq!(p("HeLLo", true), p("hello", false));
         assert_eq!(p("HeLLo", false), p("hello", false));
+        assert_eq!(p("(?i)HeLLo", false), p("hello", true));
+    }
+
+    #[test]
+    fn fixed_metacharacters_are_indexed_literally() {
+        let re = Regex::from_patterns(&["a[i]".into(), "a{b}".into()], true, Flags::default()).unwrap();
+        assert_eq!(plan(&re).to_string(), r#"(("[i]" "a[i") | ("a{b" "{b}"))"#);
+        assert_eq!(re.candidate_lines(b"ai\na[i]\na{b}").collect::<Vec<_>>(), [(3, 7), (8, 12)]);
+    }
+
+    #[test]
+    fn exact_repetition_preserves_adjacent_literals() {
+        assert_eq!(p("abc[0-9]{2,4}", false), p("abc", false));
     }
 
     #[test]
@@ -341,10 +354,10 @@ mod tests {
 
     #[test]
     fn tre_extensions_do_not_require_exact_trigrams() {
-        for pattern in [r"(hello){~1}", r"(abc)\1", "(?i)hello", r"\Qfoo.bar\E"] {
+        for pattern in [r"(hello){~1}", r"(abc)\1", "(?i:hello)", r"\Qfoo.bar\E"] {
             let re = Regex::new(pattern, Flags::default()).unwrap();
             assert_eq!(plan(&re), Query::All);
-            assert!(!re.has_literal());
+            assert_eq!(re.candidate_lines(b"other").next(), Some((0, 5)));
         }
     }
 }

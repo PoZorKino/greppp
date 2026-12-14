@@ -1,4 +1,4 @@
-use crate::engine::{self, Flags, Regex};
+use crate::engine::{Flags, Regex};
 use crate::grep::{self, Opts};
 use crate::plan::{eval, plan, Query};
 use crate::scan;
@@ -225,9 +225,9 @@ pub fn run(mut args: SearchArgs) -> Result<i32> {
     let raw = parts.join("\n");
     let ci = args.ignore_case || (args.smart_case && !has_upper(&raw));
     let flags = Flags { ci, word: args.word_regexp, multiline: args.multiline };
-    let re = match Regex::new(&join(&parts, args.fixed_strings), flags) {
+    let re = match Regex::from_patterns(&parts, args.fixed_strings, flags) {
         Ok(r) => r,
-        Err(e) if !args.fixed_strings && !e.contains("not allowed") => match Regex::new(&join(&parts, true), flags) {
+        Err(e) if !args.fixed_strings && !e.contains("not allowed") => match Regex::from_patterns(&parts, true, flags) {
             Ok(r) => {
                 eprintln!("gpp: not a valid regex, searching it as plain text (-F)");
                 r
@@ -240,15 +240,6 @@ pub fn run(mut args: SearchArgs) -> Result<i32> {
     let odd_encoding = args.encoding.as_deref().map(|e| !matches!(e.to_ascii_lowercase().as_str(), "auto" | "utf-8" | "utf8")).unwrap_or(false);
     let query = if args.invert_match || args.pre.is_some() || odd_encoding { Query::All } else { query };
     go(&args, query, re)
-}
-
-fn join(parts: &[String], fixed: bool) -> String {
-    let esc: Vec<String> = parts.iter().map(|p| if fixed { engine::escape(p) } else { p.clone() }).collect();
-    if esc.len() == 1 {
-        esc[0].clone()
-    } else {
-        esc.iter().map(|p| format!("(?:{p})")).collect::<Vec<_>>().join("|")
-    }
 }
 
 fn go(args: &SearchArgs, query: Query, m: Regex) -> Result<i32> {

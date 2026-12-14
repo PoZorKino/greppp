@@ -35,19 +35,25 @@ impl Compiled {
         };
         let input = &hay[start..];
         let count = caps.len() / 2;
-        let groups = match std::str::from_utf8(input) {
-            Ok(text) => self
-                .text
-                .captures(text, count, flags)
-                .map(|groups| groups.into_iter().map(|s| s.map(str::as_bytes)).collect()),
-            Err(_) => {
-                let Some(re) = self
-                    .bytes
-                    .get_or_init(|| Tre::new_bytes(self.pattern.as_bytes(), self.flags).ok())
-                else {
-                    return false;
-                };
-                re.captures_bytes(input, count, flags)
+        // ASCII characters have identical byte and character boundaries.
+        // TRE's byte executor avoids a locale conversion per character.
+        let groups = if input.is_ascii() {
+            self.text.captures_bytes(input, count, flags)
+        } else {
+            match std::str::from_utf8(input) {
+                Ok(text) => self
+                    .text
+                    .captures(text, count, flags)
+                    .map(|groups| groups.into_iter().map(|s| s.map(str::as_bytes)).collect()),
+                Err(_) => {
+                    let Some(re) = self
+                        .bytes
+                        .get_or_init(|| Tre::new_bytes(self.pattern.as_bytes(), self.flags).ok())
+                    else {
+                        return false;
+                    };
+                    re.captures_bytes(input, count, flags)
+                }
             }
         };
         let Ok(groups) = groups else { return false };
@@ -73,6 +79,65 @@ pub struct Regex {
     pub multiline: bool,
     pub hints: Option<Hir>,
     literal: Option<Vec<Literal>>,
+    class_run: Option<Box<ClassRun>>,
+    exact_literal: bool,
+}
+
+// A required repetition of a character class can be much cheaper to rule
+// out than to match. TRE still decides whether the candidate line matches.
+struct ClassRun {
+    members: [bool; 256],
+    min: usize,
+}
+
+impl ClassRun {
+    fn required(hir: &Hir) -> Option<Self> {
+        match hir.kind() {
+            HirKind::Capture(group) => Self::required(&group.sub),
+            HirKind::Concat(parts) => parts.iter().filter_map(Self::required).max_by_key(|run| run.min),
+            HirKind::Repetition(rep) if rep.min > 0 => {
+                let HirKind::Class(Class::Unicode(class)) = rep.sub.kind() else {
+                    return Self::required(&rep.sub);
+                };
+                let mut members = [false; 256];
+                for range in class.ranges() {
+                    if range.start().is_ascii() {
+                        let end = (range.end() as usize).min(127);
+                        members[range.start() as usize..=end].fill(true);
+                    }
+                    if !range.end().is_ascii() {
+                        // A multibyte character contributes at least one
+                        // byte. Leave its actual membership to TRE.
+                        members[128..].fill(true);
+                        break;
+                    }
+                }
+                // This filter is used only for single-line searches.
+                members[b'\n' as usize] = false;
+                Some(Self {
+                    members,
+                    min: rep.min as usize,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn find(&self, hay: &[u8], mut start: usize) -> Option<usize> {
+        // Check backwards. A non-member rules out every window containing
+        // it, so the next possible start is immediately after it.
+        'window: while start + self.min <= hay.len() {
+            for i in (start..start + self.min).rev() {
+                let b = hay[i];
+                if !self.members[b as usize] {
+                    start = i + 1;
+                    continue 'window;
+                }
+            }
+            return Some(start);
+        }
+        None
+    }
 }
 
 struct Literal {
@@ -80,13 +145,13 @@ struct Literal {
     ci: bool,
 }
 
-pub struct LitScan<'r> {
+struct LitScan<'r> {
     finders: Vec<(Option<memchr::memmem::Finder<'r>>, &'r [u8], bool)>,
     next: Vec<Option<usize>>,
 }
 
 impl LitScan<'_> {
-    pub fn next_at(&mut self, hay: &[u8], from: usize) -> Option<usize> {
+    fn next_at(&mut self, hay: &[u8], from: usize) -> Option<usize> {
         let mut best: Option<usize> = None;
         for (k, (f, bytes, ci)) in self.finders.iter().enumerate() {
             let stale = match self.next[k] {
@@ -112,13 +177,15 @@ impl LitScan<'_> {
     }
 }
 
-pub use regex_syntax::escape;
-
 // TRE has no public syntax tree. Only derive index and line filters for
 // common syntax. In particular, fuzzy matching can change every literal.
 fn hints(pattern: &str, ci: bool) -> Option<Hir> {
     if (ci && !pattern.is_ascii())
-        || pattern.contains('{')
+        || pattern.split('{').skip(1).any(|tail| {
+            !tail
+                .split_once('}')
+                .is_some_and(|(bound, _)| bound.bytes().all(|b| b.is_ascii_digit() || b == b','))
+        })
         || pattern.split("(?").skip(1).any(|tail| !tail.starts_with(':'))
         || pattern.contains("[:")
         || pattern.contains("&&")
@@ -174,7 +241,37 @@ fn required(hir: &Hir, ci: bool) -> Option<Vec<Literal>> {
 }
 
 impl Regex {
-    pub fn new(pattern: &str, f: Flags) -> Result<Self, String> {
+    pub fn from_patterns(parts: &[String], fixed: bool, flags: Flags) -> Result<Self, String> {
+        if fixed {
+            // Use the original bytes for planning. Escaping metacharacters for
+            // TRE must not turn fixed text into an unplannable expression.
+            let pattern = parts
+                .iter()
+                .map(|p| regex_syntax::escape(p))
+                .collect::<Vec<_>>()
+                .join("|");
+            let hints = (!flags.ci || pattern.is_ascii())
+                .then(|| Hir::alternation(parts.iter().map(|p| Hir::literal(p.as_bytes())).collect()));
+            return Self::compile(&pattern, flags, hints);
+        }
+        if let [only] = parts {
+            return Self::new(only, flags);
+        }
+        let pattern = parts.iter().map(|p| format!("(?:{p})")).collect::<Vec<_>>().join("|");
+        Self::new(&pattern, flags)
+    }
+
+    pub fn new(pattern: &str, mut f: Flags) -> Result<Self, String> {
+        let pattern = if let Some(rest) = pattern.strip_prefix("(?i)") {
+            f.ci = true;
+            rest
+        } else {
+            pattern
+        };
+        Self::compile(pattern, f, hints(pattern, f.ci))
+    }
+
+    fn compile(pattern: &str, f: Flags, hints: Option<Hir>) -> Result<Self, String> {
         let escaped_newline = pattern.split("\\\\").any(|part| part.contains("\\n"));
         if !f.multiline && (pattern.contains('\n') || escaped_newline) {
             return Err("the literal \"\\n\" is not allowed in a regex, use -U to match across lines".into());
@@ -194,8 +291,14 @@ impl Regex {
         // tre-regex takes a capture capacity. Counting opening parentheses
         // gives a safe upper bound even for escaped or non-capturing groups.
         let slots = 2 * (1 + pattern.matches('(').count());
-        let hints = hints(pattern, f.ci);
         let literal = hints.as_ref().and_then(|hir| required(hir, f.ci));
+        let class_run = if literal.is_none() && !f.ci {
+            hints.as_ref().and_then(ClassRun::required).map(Box::new)
+        } else {
+            None
+        };
+        let exact_literal =
+            !f.ci && !f.word && literal.is_some() && matches!(hints.as_ref().map(Hir::kind), Some(HirKind::Literal(_)));
         let multiline = f.multiline && hints.as_ref().is_none_or(can_match_newline);
         Ok(Self {
             compiled,
@@ -205,6 +308,8 @@ impl Regex {
             multiline,
             hints,
             literal,
+            class_run,
+            exact_literal,
         })
     }
 
@@ -238,20 +343,42 @@ impl Regex {
     }
 
     pub fn is_match(&self, hay: &[u8]) -> bool {
+        if !self.word && hay.is_ascii() {
+            return self
+                .compiled
+                .text
+                .is_match_bytes(hay, RegexecFlags::NONE)
+                .unwrap_or(false);
+        }
         self.find_at(hay, 0).is_some()
     }
 
-    pub fn find_literal(&self, hay: &[u8], from: usize) -> Option<usize> {
-        let lits = self.literal.as_ref()?;
-        Some(
-            lits.iter()
-                .filter_map(|l| find_lit(&l.bytes, l.ci, hay, from))
-                .min()
-                .unwrap_or(usize::MAX),
-        )
+    pub fn candidate_lines<'a>(&'a self, hay: &'a [u8]) -> impl Iterator<Item = (usize, usize)> + 'a {
+        let mut literals = self.lit_scan();
+        let mut pos = 0;
+        std::iter::from_fn(move || {
+            if pos >= hay.len() {
+                return None;
+            }
+            let at = if let Some(scan) = &mut literals {
+                scan.next_at(hay, pos)?
+            } else if let Some(run) = &self.class_run {
+                run.find(hay, pos)?
+            } else {
+                pos
+            };
+            let start = memchr::memrchr(b'\n', &hay[pos..at]).map_or(pos, |i| pos + i + 1);
+            let end = memchr::memchr(b'\n', &hay[at..]).map_or(hay.len(), |i| at + i);
+            pos = end + 1;
+            Some((start, end))
+        })
     }
 
-    pub fn lit_scan(&self) -> Option<LitScan<'_>> {
+    pub fn matches_candidate(&self, line: &[u8]) -> bool {
+        self.exact_literal || self.is_match(line)
+    }
+
+    fn lit_scan(&self) -> Option<LitScan<'_>> {
         let lits = self.literal.as_ref()?;
         let finders: Vec<_> = lits
             .iter()
@@ -272,10 +399,6 @@ impl Regex {
             finders,
             next: vec![None; n],
         })
-    }
-
-    pub fn has_literal(&self) -> bool {
-        self.literal.is_some()
     }
 
     pub fn interpolate(&self, caps: &[Option<usize>], hay: &[u8], rep: &[u8], dst: &mut Vec<u8>) {
@@ -378,4 +501,27 @@ fn find_lit(lit: &[u8], ci: bool, hay: &[u8], from: usize) -> Option<usize> {
         at = i + 1;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn required_class_run_skips_lines_but_tre_checks_the_anchors() {
+        let re = Regex::new("^[0-9]{3,5}$", Flags::default()).unwrap();
+        let data = b"ab12\n3\nx123\n98765\n99";
+        let candidates: Vec<_> = re.candidate_lines(data).map(|(s, e)| &data[s..e]).collect();
+        assert_eq!(candidates, [b"x123".as_slice(), b"98765".as_slice()]);
+        assert!(!re.matches_candidate(candidates[0]));
+        assert!(re.matches_candidate(candidates[1]));
+    }
+
+    #[test]
+    fn optional_and_alternative_runs_do_not_exclude_lines() {
+        for pattern in ["([0-9]{3})?", "[0-9]{3}|[a-z]{2}"] {
+            let re = Regex::new(pattern, Flags::default()).unwrap();
+            assert_eq!(re.candidate_lines(b"ab\n123").count(), 2);
+        }
+    }
 }
