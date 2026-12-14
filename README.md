@@ -12,6 +12,7 @@ gpp -i -w nullptr
 
 - no setup step: searching a folder with no index answers right away with a plain parallel scan (rg speed) and starts indexing it in the background, every search after that is instant. `~` and `/` only get the scan
 - `gpp index [dir]` builds or refreshes the index, current folder by default (`--full` to rebuild, `--mem-mb 768` RAM budget, `--hidden`, `--no-ignore`, `--max-filesize-mb 16`)
+- `gpp replace <pattern> <replacement> [path...]` rewrites matches in place and only opens the files the index says can match. same flags as search (`-i -S -F -w -P -U -g -t -T`), `$1` / `${name}` in the replacement, `--dry-run` shows `- old` / `+ new` without writing. the index is updated right after, so the next search sees the new text
 - a pattern that isn't valid regex (like `-> {`) is searched as plain text
 - `gpp daemon [dir...]` watches every indexed folder (or the ones given) and keeps the index live, edits show up in ~150 ms
 - `gpp list` shows indexed folders and whether a daemon has them
@@ -56,6 +57,17 @@ linux kernel, 97k files, 1.6 GB of text, nvme, 16 cores:
 | `copy_from_user\|copy_to_user`, warm | 1621 ms | 85 ms | 16 ms |
 
 same lines as rg on every query. index: 2.3 s cold, 1.3 s warm, 152 MB, ~600 MB peak RAM (`--mem-mb` caps it). cold means `echo 3 > /proc/sys/vm/drop_caches` before each run, see `tests/cold.sh`.
+
+### replace
+
+`kmem_cache_alloc_node` -> `KMEM_X` across the whole kernel (97k files), all four give the same 48 changes:
+
+| | time |
+|---|---|
+| `find \| xargs -P16 sed -i` | 1417 ms |
+| `find \| xargs -P16 sd` | 1451 ms |
+| `rg -l \| xargs sed -i` | 98 ms |
+| `gpp replace` | 16 ms |
 
 ### chromium
 

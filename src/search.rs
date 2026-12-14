@@ -148,30 +148,30 @@ fn search_one<M: Matcher, W: WriteColor>(o: &Opts, w: W, m: &M, src: Src, shown:
     (p.into_inner(), hit)
 }
 
-struct Filter {
+pub(crate) struct Filter {
     globs: Override,
     types: Types,
 }
 
 impl Filter {
-    fn new(a: &SearchArgs) -> Result<Filter> {
+    pub(crate) fn new(globs: &[String], types: &[String], types_not: &[String]) -> Result<Filter> {
         let cwd = std::env::current_dir()?;
         let mut ob = OverrideBuilder::new(&cwd);
-        for g in &a.glob {
+        for g in globs {
             ob.add(g).with_context(|| format!("bad glob {g}"))?;
         }
         let mut tb = TypesBuilder::new();
         tb.add_defaults();
-        for t in &a.types {
+        for t in types {
             tb.select(t);
         }
-        for t in &a.types_not {
+        for t in types_not {
             tb.negate(t);
         }
         Ok(Filter { globs: ob.build()?, types: tb.build().context("bad --type")? })
     }
 
-    fn allows(&self, p: &Path) -> bool {
+    pub(crate) fn allows(&self, p: &Path) -> bool {
         !self.globs.matched(p, false).is_ignore() && !self.types.matched(p, false).is_ignore()
     }
 }
@@ -230,7 +230,7 @@ impl Out {
     }
 }
 
-fn has_upper(p: &str) -> bool {
+pub(crate) fn has_upper(p: &str) -> bool {
     let mut esc = false;
     for c in p.chars() {
         if esc {
@@ -328,7 +328,7 @@ fn go<M: Matcher + Sync>(args: &SearchArgs, query: Query, m: M) -> Result<i32> {
         return Ok(code(&out));
     }
 
-    let filter = Filter::new(args)?;
+    let filter = Filter::new(&args.glob, &args.types, &args.types_not)?;
     let paths = if args.paths.is_empty() { vec![PathBuf::from(".")] } else { args.paths.clone() };
     for p in &paths {
         let target = p.canonicalize().with_context(|| format!("can't open {}", p.display()))?;
@@ -377,33 +377,9 @@ fn search_target<M: Matcher + Sync>(
         eprintln!("gpp: no daemon running, index is {} old. run `gpp daemon` or pass --fresh", ago(st.age()));
     }
 
-    let sub = target.strip_prefix(&st.cfg.root).unwrap_or(Path::new("")).to_string_lossy().replace('\\', "/");
-    let in_sub = |p: &str| sub.is_empty() || p == sub || (p.starts_with(&sub) && p.as_bytes().get(sub.len()) == Some(&b'/'));
-
-    let mut cands: Vec<&str> = Vec::new();
-    let mut shadow: HashSet<&str> = HashSet::new();
-    for si in (0..st.segs.len()).rev() {
-        let seg = &st.segs[si];
-        let ids = match eval(query, seg) {
-            Some(v) => v,
-            None => (0..seg.ndocs as u32).collect(),
-        };
-        for id in ids {
-            let d = seg.doc(id);
-            if d.flag == LIVE && !shadow.contains(d.path) && in_sub(d.path) {
-                cands.push(d.path);
-            }
-        }
-        if si > 0 {
-            for id in 0..seg.ndocs as u32 {
-                shadow.insert(seg.doc(id).path);
-            }
-        }
-    }
+    let mut full: Vec<PathBuf> = indexed_candidates(&st, query, target).into_iter().filter(|p| filter.allows(p)).collect();
     let t_plan = t0.elapsed();
 
-    let root = &st.cfg.root;
-    let mut full: Vec<PathBuf> = cands.iter().map(|rel| root.join(rel)).filter(|p| filter.allows(p)).collect();
     if out.o.heading || out.o.before + out.o.after > 0 {
         full.sort();
     }
@@ -421,6 +397,52 @@ fn search_target<M: Matcher + Sync>(
         );
     }
     Ok(())
+}
+
+pub(crate) fn indexed_candidates(st: &Store, query: &Query, target: &Path) -> Vec<PathBuf> {
+    let sub = target.strip_prefix(&st.cfg.root).unwrap_or(Path::new("")).to_string_lossy().replace('\\', "/");
+    let in_sub = |p: &str| sub.is_empty() || p == sub || (p.starts_with(&sub) && p.as_bytes().get(sub.len()) == Some(&b'/'));
+    let mut cands: Vec<PathBuf> = Vec::new();
+    let mut shadow: HashSet<&str> = HashSet::new();
+    for si in (0..st.segs.len()).rev() {
+        let seg = &st.segs[si];
+        let ids = match eval(query, seg) {
+            Some(v) => v,
+            None => (0..seg.ndocs as u32).collect(),
+        };
+        for id in ids {
+            let d = seg.doc(id);
+            if d.flag == LIVE && !shadow.contains(d.path) && in_sub(d.path) {
+                cands.push(st.cfg.root.join(d.path));
+            }
+        }
+        if si > 0 {
+            for id in 0..seg.ndocs as u32 {
+                shadow.insert(seg.doc(id).path);
+            }
+        }
+    }
+    cands
+}
+
+pub(crate) fn walk_files(target: &Path, filter: &Filter) -> Vec<PathBuf> {
+    let cfg = store::Config::new(target.to_path_buf());
+    let max = cfg.max_filesize;
+    let found = Mutex::new(Vec::new());
+    scan::walk_builder(&cfg, target).build_parallel().run(|| {
+        let found = &found;
+        Box::new(move |e| {
+            let Ok(e) = e else { return WalkState::Continue };
+            if e.file_type().map(|t| t.is_file()).unwrap_or(false)
+                && e.metadata().map(|md| md.len() <= max).unwrap_or(false)
+                && filter.allows(e.path())
+            {
+                found.lock().unwrap().push(e.path().to_path_buf());
+            }
+            WalkState::Continue
+        })
+    });
+    found.into_inner().unwrap()
 }
 
 fn plain_scan<M: Matcher + Sync>(target: &Path, m: &M, filter: &Filter, out: &Out) {
@@ -444,7 +466,7 @@ fn plain_scan<M: Matcher + Sync>(target: &Path, m: &M, filter: &Filter, out: &Ou
     });
 }
 
-fn background_index(dir: &Path) -> String {
+pub(crate) fn background_index(dir: &Path) -> String {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
     if dir.parent().is_none() || home.as_deref() == Some(dir) {
         return format!("not indexing {} automatically, it's too big. run `gpp index {}` if you want it", dir.display(), dir.display());

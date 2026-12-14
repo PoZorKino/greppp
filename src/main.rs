@@ -1,5 +1,6 @@
 mod daemon;
 mod plan;
+mod replace;
 mod scan;
 mod search;
 mod seg;
@@ -15,7 +16,7 @@ use store::{Config, Store};
     name = "gpp",
     version,
     about = "grep++: grep with an index",
-    after_help = "commands:\n  gpp index <dir>      build or refresh the index for a folder\n  gpp daemon [dir...]  keep indexes live while files change\n  gpp list             show indexed folders"
+    after_help = "commands:\n  gpp index <dir>      build or refresh the index for a folder\n  gpp daemon [dir...]  keep indexes live while files change\n  gpp list             show indexed folders\n  gpp replace <pattern> <replacement> [path...]  rewrite matches in place"
 )]
 pub struct SearchArgs {
     pub pattern: String,
@@ -158,6 +159,7 @@ fn main() {
         "index" => index_cmd(sub("gpp index", &args)),
         "daemon" => daemon::run(sub::<DaemonArgs>("gpp daemon", &args).dirs),
         "list" => list_cmd(),
+        "replace" => replace::run(sub("gpp replace", &args)),
         _ => search::run(SearchArgs::parse_from(args)),
     };
     match result {
