@@ -27,6 +27,14 @@ indexes live in `~/.cache/gpp` (`%LOCALAPPDATA%\gpp` on windows, or `$GPP_INDEX_
 cargo install --git https://github.com/PoZorKino/greppp
 ```
 
+keep indexes live in the background (linux, systemd, cargo install):
+
+```
+mkdir -p ~/.config/systemd/user
+curl -sL https://raw.githubusercontent.com/PoZorKino/greppp/main/contrib/gpp-daemon.service | sed "s|/usr/bin/gpp|$HOME/.cargo/bin/gpp|" > ~/.config/systemd/user/gpp-daemon.service
+systemctl --user enable --now gpp-daemon
+```
+
 ## numbers
 
 linux kernel, 97k files, 1.6 GB of text, nvme, 16 cores:

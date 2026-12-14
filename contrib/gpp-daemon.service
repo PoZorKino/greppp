@@ -1,0 +1,10 @@
+[Unit]
+Description=greppp index daemon
+
+[Service]
+ExecStart=/usr/bin/gpp daemon
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target
