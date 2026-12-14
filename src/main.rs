@@ -1,0 +1,130 @@
+mod daemon;
+mod plan;
+mod scan;
+mod search;
+mod seg;
+mod store;
+
+use clap::Parser;
+use std::ffi::OsString;
+use std::path::PathBuf;
+use store::{Config, Store};
+
+#[derive(Parser)]
+#[command(
+    name = "gpp",
+    version,
+    about = "grep++: grep with an index",
+    after_help = "commands:\n  gpp index <dir>      build or refresh the index for a folder\n  gpp daemon [dir...]  keep indexes live while files change\n  gpp list             show indexed folders"
+)]
+pub struct SearchArgs {
+    pub pattern: String,
+    pub path: Option<PathBuf>,
+    #[arg(short = 'i', long)]
+    pub ignore_case: bool,
+    #[arg(short = 'F', long)]
+    pub fixed_strings: bool,
+    #[arg(short = 'w', long)]
+    pub word_regexp: bool,
+    #[arg(short = 'l', long)]
+    pub files_with_matches: bool,
+    #[arg(long, help = "rescan changed files before searching")]
+    pub fresh: bool,
+    #[arg(long)]
+    pub stats: bool,
+    #[arg(long, default_value = "auto", value_parser = ["auto", "always", "never"])]
+    pub color: String,
+}
+
+#[derive(Parser)]
+#[command(name = "gpp index", about = "build or refresh the index for a folder")]
+struct IndexArgs {
+    dir: PathBuf,
+    #[arg(long)]
+    hidden: bool,
+    #[arg(long)]
+    no_ignore: bool,
+    #[arg(long, default_value_t = 16)]
+    max_filesize_mb: u64,
+    #[arg(long, help = "rebuild from scratch")]
+    full: bool,
+}
+
+#[derive(Parser)]
+#[command(name = "gpp daemon", about = "watch indexed folders and keep their indexes live")]
+struct DaemonArgs {
+    dirs: Vec<PathBuf>,
+}
+
+fn index_cmd(a: IndexArgs) -> anyhow::Result<i32> {
+    let root = a.dir.canonicalize()?;
+    let cfg = Config { root: root.clone(), hidden: a.hidden, no_ignore: a.no_ignore, max_filesize: a.max_filesize_mb << 20 };
+    if !a.full {
+        if let Ok(mut st) = Store::open_root(&root) {
+            if st.cfg == cfg {
+                let d = st.reconcile()?;
+                eprintln!(
+                    "refreshed {}: +{} ~{} -{} in {:.2}s ({} segs)",
+                    root.display(),
+                    d.added,
+                    d.changed,
+                    d.removed,
+                    d.secs,
+                    st.segs.len()
+                );
+                return Ok(0);
+            }
+        }
+    }
+    let (_, r) = Store::build(cfg)?;
+    eprintln!(
+        "indexed {} files ({:.1} MB) in {:.2}s, skipped {} binary/large\nindex {:.1} MB ({:.0}% of text), {} trigrams, {} postings\nrun `gpp daemon` to keep it live",
+        r.files,
+        r.bytes as f64 / 1048576.0,
+        r.secs,
+        r.skipped,
+        r.write.bytes as f64 / 1048576.0,
+        r.write.bytes as f64 * 100.0 / r.bytes.max(1) as f64,
+        r.write.trigrams,
+        r.write.postings
+    );
+    Ok(0)
+}
+
+fn list_cmd() -> anyhow::Result<i32> {
+    for dir in store::all() {
+        match Store::open(&dir) {
+            Ok(st) => println!(
+                "{}\t{} files\t{} segs\tdaemon {}",
+                st.cfg.root.display(),
+                st.live_files(),
+                st.segs.len(),
+                if st.daemon_running() { "yes" } else { "no" }
+            ),
+            Err(e) => println!("{}\tbroken: {e:#}", dir.display()),
+        }
+    }
+    Ok(0)
+}
+
+fn sub<T: Parser>(name: &str, args: &[OsString]) -> T {
+    T::parse_from(std::iter::once(OsString::from(name)).chain(args[2..].iter().cloned()))
+}
+
+fn main() {
+    let args: Vec<OsString> = std::env::args_os().collect();
+    let first = args.get(1).and_then(|a| a.to_str()).unwrap_or("");
+    let result = match first {
+        "index" => index_cmd(sub("gpp index", &args)),
+        "daemon" => daemon::run(sub::<DaemonArgs>("gpp daemon", &args).dirs),
+        "list" => list_cmd(),
+        _ => search::run(SearchArgs::parse_from(args)),
+    };
+    match result {
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            eprintln!("gpp: {e:#}");
+            std::process::exit(2);
+        }
+    }
+}

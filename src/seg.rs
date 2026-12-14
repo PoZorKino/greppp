@@ -1,0 +1,326 @@
+use anyhow::{bail, Result};
+use memmap2::Mmap;
+use std::fs::File;
+use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::path::Path;
+
+const MAGIC: &[u8; 8] = b"GPPSEG02";
+const HEADER_LEN: usize = 64;
+const DOC_LEN: usize = 32;
+const DIR_LEN: usize = 16;
+
+pub const LIVE: u32 = 0;
+pub const DELETED: u32 = 1;
+pub const SKIPPED: u32 = 2;
+
+#[derive(Clone, Debug)]
+pub struct Doc {
+    pub path: String,
+    pub size: u64,
+    pub mtime: i64,
+    pub flag: u32,
+}
+
+impl Doc {
+    pub fn tombstone(path: String) -> Doc {
+        Doc { path, size: 0, mtime: 0, flag: DELETED }
+    }
+}
+
+pub const BUCKETS: usize = 256;
+
+pub struct Builder {
+    pub docs: Vec<Doc>,
+    pub pairs: Vec<Vec<u64>>,
+}
+
+impl Default for Builder {
+    fn default() -> Self {
+        Builder { docs: Vec::new(), pairs: (0..BUCKETS).map(|_| Vec::new()).collect() }
+    }
+}
+
+impl Builder {
+    pub fn add(&mut self, doc: Doc, tris: &[u32]) {
+        let id = self.docs.len() as u64;
+        for &t in tris {
+            self.pairs[(t >> 16) as usize].push(((t as u64 & 0xFFFF) << 32) | id);
+        }
+        self.docs.push(doc);
+    }
+
+    #[inline]
+    pub fn next_id(&self) -> u64 {
+        self.docs.len() as u64
+    }
+
+    #[inline]
+    pub fn push_tri(&mut self, t: u32, id: u64) {
+        self.pairs[(t >> 16) as usize].push(((t as u64 & 0xFFFF) << 32) | id);
+    }
+
+    pub fn absorb(&mut self, mut other: Builder) {
+        let off = self.docs.len() as u64;
+        self.docs.append(&mut other.docs);
+        for (mine, theirs) in self.pairs.iter_mut().zip(other.pairs) {
+            if mine.is_empty() && off == 0 {
+                *mine = theirs;
+            } else {
+                mine.extend(theirs.into_iter().map(|p| p + off));
+            }
+        }
+    }
+}
+
+pub struct WriteStats {
+    pub bytes: u64,
+    pub trigrams: usize,
+    pub postings: u64,
+}
+
+struct Encoded {
+    dir: Vec<(u32, u32, u64)>,
+    blob: Vec<u8>,
+    postings: u64,
+}
+
+fn put_varint(out: &mut Vec<u8>, mut v: u32) {
+    while v >= 0x80 {
+        out.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+fn encode_bucket(bucket: usize, mut v: Vec<u64>) -> Encoded {
+    v.sort_unstable();
+    let mut dir = Vec::new();
+    let mut blob = Vec::with_capacity(v.len() + v.len() / 2);
+    let mut i = 0;
+    while i < v.len() {
+        let key = (v[i] >> 32) as u32;
+        let start_off = blob.len() as u64;
+        let mut prev = 0u32;
+        let mut n = 0u32;
+        while i < v.len() && (v[i] >> 32) as u32 == key {
+            let id = v[i] as u32;
+            put_varint(&mut blob, id - prev);
+            prev = id;
+            n += 1;
+            i += 1;
+        }
+        dir.push((((bucket as u32) << 16) | key, n, start_off));
+    }
+    Encoded { dir, blob, postings: v.len() as u64 }
+}
+
+pub fn write_builders(path: &Path, parts: &mut [Builder]) -> Result<WriteStats> {
+    use rayon::prelude::*;
+    let mut offs = Vec::with_capacity(parts.len());
+    let mut o = 0u64;
+    for p in parts.iter() {
+        offs.push(o);
+        o += p.docs.len() as u64;
+    }
+    let mut by_bucket: Vec<Vec<(Vec<u64>, u64)>> = (0..BUCKETS).map(|_| Vec::new()).collect();
+    for (p, &off) in parts.iter_mut().zip(&offs) {
+        for (b, v) in p.pairs.iter_mut().enumerate() {
+            if !v.is_empty() {
+                by_bucket[b].push((std::mem::take(v), off));
+            }
+        }
+    }
+    let encoded: Vec<Encoded> = by_bucket
+        .into_par_iter()
+        .enumerate()
+        .map(|(b, lists)| {
+            let total = lists.iter().map(|l| l.0.len()).sum();
+            let mut v: Vec<u64> = Vec::with_capacity(total);
+            for (l, off) in lists {
+                if off == 0 {
+                    v.extend_from_slice(&l);
+                } else {
+                    v.extend(l.into_iter().map(|p| p + off));
+                }
+            }
+            encode_bucket(b, v)
+        })
+        .collect();
+    let docs: Vec<&Doc> = parts.iter().flat_map(|p| p.docs.iter()).collect();
+    write_encoded(path, &docs, encoded)
+}
+
+pub fn write(path: &Path, docs: &[&Doc], postings: impl Iterator<Item = (u32, Vec<u32>)>) -> Result<WriteStats> {
+    let mut dir = Vec::new();
+    let mut blob = Vec::new();
+    let mut total = 0u64;
+    for (t, ids) in postings {
+        if ids.is_empty() {
+            continue;
+        }
+        let off = blob.len() as u64;
+        let mut prev = 0u32;
+        for &id in &ids {
+            put_varint(&mut blob, id - prev);
+            prev = id;
+        }
+        dir.push((t, ids.len() as u32, off));
+        total += ids.len() as u64;
+    }
+    write_encoded(path, docs, vec![Encoded { dir, blob, postings: total }])
+}
+
+fn write_encoded(path: &Path, docs: &[&Doc], chunks: Vec<Encoded>) -> Result<WriteStats> {
+    let mut doc_tab = Vec::with_capacity(docs.len() * DOC_LEN);
+    let mut strs = Vec::new();
+    for d in docs {
+        doc_tab.extend_from_slice(&(strs.len() as u64).to_le_bytes());
+        doc_tab.extend_from_slice(&d.size.to_le_bytes());
+        doc_tab.extend_from_slice(&d.mtime.to_le_bytes());
+        doc_tab.extend_from_slice(&d.flag.to_le_bytes());
+        doc_tab.extend_from_slice(&0u32.to_le_bytes());
+        strs.extend_from_slice(&(d.path.len() as u32).to_le_bytes());
+        strs.extend_from_slice(d.path.as_bytes());
+    }
+
+    let tmp = path.with_extension("tmp");
+    let mut f = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
+    f.write_all(&[0u8; HEADER_LEN])?;
+    f.write_all(&doc_tab)?;
+    f.write_all(&strs)?;
+    let docs_off = HEADER_LEN as u64;
+    let strs_off = docs_off + doc_tab.len() as u64;
+    let post_off = strs_off + strs.len() as u64;
+
+    let mut dir = Vec::new();
+    let mut pos = 0u64;
+    let mut total = 0u64;
+    for c in chunks {
+        f.write_all(&c.blob)?;
+        for (t, n, off) in c.dir {
+            dir.extend_from_slice(&t.to_le_bytes());
+            dir.extend_from_slice(&n.to_le_bytes());
+            dir.extend_from_slice(&(pos + off).to_le_bytes());
+        }
+        pos += c.blob.len() as u64;
+        total += c.postings;
+    }
+    let dir_off = post_off + pos;
+    f.write_all(&dir)?;
+    let end = dir_off + dir.len() as u64;
+
+    let mut file = f.into_inner()?;
+    file.seek(SeekFrom::Start(0))?;
+    let mut hdr = Vec::with_capacity(HEADER_LEN);
+    hdr.extend_from_slice(MAGIC);
+    for v in [docs.len() as u64, (dir.len() / DIR_LEN) as u64, docs_off, strs_off, post_off, dir_off, end] {
+        hdr.extend_from_slice(&v.to_le_bytes());
+    }
+    file.write_all(&hdr)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path)?;
+    Ok(WriteStats { bytes: end, trigrams: dir.len() / DIR_LEN, postings: total })
+}
+
+pub struct DocRef<'a> {
+    pub path: &'a str,
+    pub size: u64,
+    pub mtime: i64,
+    pub flag: u32,
+}
+
+pub struct Segment {
+    map: Mmap,
+    pub ndocs: usize,
+    pub ntri: usize,
+    docs_off: usize,
+    strs_off: usize,
+    post_off: usize,
+    dir_off: usize,
+}
+
+impl Segment {
+    pub fn open(path: &Path) -> Result<Segment> {
+        let f = File::open(path)?;
+        let map = unsafe { Mmap::map(&f)? };
+        if map.len() < HEADER_LEN || &map[..8] != MAGIC {
+            bail!("{} is not a gpp segment", path.display());
+        }
+        let h = |i: usize| u64::from_le_bytes(map[8 + i * 8..16 + i * 8].try_into().unwrap()) as usize;
+        if h(6) != map.len() {
+            bail!("{} is truncated", path.display());
+        }
+        Ok(Segment { ndocs: h(0), ntri: h(1), docs_off: h(2), strs_off: h(3), post_off: h(4), dir_off: h(5), map })
+    }
+
+    fn u32_at(&self, off: usize) -> u32 {
+        u32::from_le_bytes(self.map[off..off + 4].try_into().unwrap())
+    }
+
+    fn u64_at(&self, off: usize) -> u64 {
+        u64::from_le_bytes(self.map[off..off + 8].try_into().unwrap())
+    }
+
+    pub fn doc(&self, id: u32) -> DocRef<'_> {
+        let at = self.docs_off + id as usize * DOC_LEN;
+        let off = self.strs_off + self.u64_at(at) as usize;
+        let len = self.u32_at(off) as usize;
+        DocRef {
+            path: std::str::from_utf8(&self.map[off + 4..off + 4 + len]).unwrap_or(""),
+            size: self.u64_at(at + 8),
+            mtime: self.u64_at(at + 16) as i64,
+            flag: self.u32_at(at + 24),
+        }
+    }
+
+    pub fn trigram_at(&self, i: usize) -> u32 {
+        self.u32_at(self.dir_off + i * DIR_LEN)
+    }
+
+    fn find(&self, tri: u32) -> Option<(usize, usize)> {
+        let (mut lo, mut hi) = (0usize, self.ntri);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let at = self.dir_off + mid * DIR_LEN;
+            let t = self.u32_at(at);
+            if t == tri {
+                return Some((self.u32_at(at + 4) as usize, self.u64_at(at + 8) as usize));
+            }
+            if t < tri {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        None
+    }
+
+    pub fn count(&self, tri: u32) -> usize {
+        self.find(tri).map(|f| f.0).unwrap_or(0)
+    }
+
+    pub fn postings(&self, tri: u32) -> Vec<u32> {
+        let Some((n, off)) = self.find(tri) else { return Vec::new() };
+        let mut out = Vec::with_capacity(n);
+        let data = &self.map[self.post_off + off..];
+        let mut pos = 0;
+        let mut prev = 0u32;
+        for _ in 0..n {
+            let mut v = 0u32;
+            let mut shift = 0;
+            loop {
+                let b = data[pos];
+                pos += 1;
+                v |= ((b & 0x7f) as u32) << shift;
+                if b < 0x80 {
+                    break;
+                }
+                shift += 7;
+            }
+            prev += v;
+            out.push(prev);
+        }
+        out
+    }
+}

@@ -1,0 +1,28 @@
+[package]
+name = "greppp"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.91"
+
+[[bin]]
+name = "gpp"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+grep-matcher = "0.1"
+grep-printer = "0.2"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+ignore = "0.4"
+memmap2 = "0.9"
+rayon = "1"
+regex-syntax = "0.8"
+termcolor = "1"
+notify = "8"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"

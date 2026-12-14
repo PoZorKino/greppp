@@ -1,0 +1,292 @@
+use crate::scan::{self, mtime_of, rel_string, walk_builder};
+use crate::seg::{Builder, Doc, DELETED};
+use crate::store::{self, cache_dir, Config, Store};
+use anyhow::{bail, Result};
+use notify::event::{AccessKind, AccessMode, ModifyKind};
+use notify::{Event, EventKind, RecursiveMode, Watcher};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::fs::{File, Metadata};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+const SETTLE: Duration = Duration::from_millis(100);
+const MAX_BATCH: Duration = Duration::from_secs(1);
+
+struct Filter {
+    cfg: Config,
+    cache: PathBuf,
+    children: HashMap<PathBuf, (HashSet<OsString>, HashSet<OsString>)>,
+}
+
+impl Filter {
+    fn new(cfg: Config) -> Filter {
+        Filter { cfg, cache: cache_dir(), children: HashMap::new() }
+    }
+
+    fn list(&self, dir: &Path) -> (HashSet<OsString>, HashSet<OsString>) {
+        let mut ok = HashSet::new();
+        for e in walk_builder(&self.cfg, dir).max_depth(Some(1)).build().flatten() {
+            if e.depth() == 1 {
+                ok.insert(e.file_name().to_os_string());
+            }
+        }
+        let mut no = HashSet::new();
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let n = e.file_name();
+                if !ok.contains(&n) {
+                    no.insert(n);
+                }
+            }
+        }
+        (ok, no)
+    }
+
+    fn child_ok(&mut self, dir: &Path, name: &OsStr) -> bool {
+        if let Some((ok, no)) = self.children.get(dir) {
+            if ok.contains(name) {
+                return true;
+            }
+            if no.contains(name) {
+                return false;
+            }
+        }
+        let l = self.list(dir);
+        let r = l.0.contains(name);
+        self.children.insert(dir.to_path_buf(), l);
+        r
+    }
+
+    fn allowed(&mut self, p: &Path) -> bool {
+        if p.starts_with(&self.cache) {
+            return false;
+        }
+        let Ok(rel) = p.strip_prefix(&self.cfg.root) else { return false };
+        let mut cur = self.cfg.root.clone();
+        for c in rel.components() {
+            let name = c.as_os_str();
+            if !self.child_ok(&cur, name) {
+                return false;
+            }
+            cur.push(name);
+        }
+        true
+    }
+}
+
+struct Root {
+    store: Store,
+    live: HashMap<String, (u64, i64)>,
+    filter: Filter,
+    _lock: File,
+}
+
+impl Root {
+    fn stale(&self, rel: &str, m: &Metadata) -> bool {
+        self.live.get(rel) != Some(&(m.len(), mtime_of(m)))
+    }
+
+    fn log(&self, what: &str, t: Instant) {
+        eprintln!(
+            "[{}] {} in {:.0} ms ({} segs)",
+            self.store.cfg.root.display(),
+            what,
+            t.elapsed().as_secs_f64() * 1000.0,
+            self.store.segs.len()
+        );
+    }
+
+    fn reconcile(&mut self) -> Result<()> {
+        let t = Instant::now();
+        self.filter.children.clear();
+        let d = self.store.reconcile()?;
+        self.live = self.store.live();
+        self.log(&format!("rescan +{} ~{} -{}", d.added, d.changed, d.removed), t);
+        Ok(())
+    }
+
+    fn handle(&mut self, paths: &BTreeMap<PathBuf, bool>, rescan: bool) -> Result<()> {
+        let root = self.store.cfg.root.clone();
+        let cache = cache_dir();
+        let mine: Vec<(&PathBuf, bool)> = paths
+            .iter()
+            .filter(|(p, _)| p.starts_with(&root) && !p.starts_with(&cache))
+            .map(|(p, c)| (p, *c))
+            .collect();
+        if rescan {
+            return self.reconcile();
+        }
+        if mine.is_empty() {
+            return Ok(());
+        }
+        let ignore_changed = mine.iter().any(|(p, _)| {
+            matches!(p.file_name().and_then(|n| n.to_str()), Some(".gitignore" | ".ignore" | ".rgignore"))
+        });
+        if ignore_changed {
+            return self.reconcile();
+        }
+
+        let t = Instant::now();
+        let mut upsert: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut tomb: BTreeSet<String> = BTreeSet::new();
+        for (p, created) in mine {
+            let rel = rel_string(&root, p);
+            if rel.is_empty() {
+                continue;
+            }
+            match std::fs::symlink_metadata(p) {
+                Ok(m) if m.is_file() => {
+                    if self.filter.allowed(p) && self.stale(&rel, &m) {
+                        upsert.insert(p.clone());
+                    }
+                }
+                Ok(m) if m.is_dir() => {
+                    if created && self.filter.allowed(p) {
+                        for (r, size, mtime) in scan::stat_walk(&self.store.cfg, p) {
+                            if self.live.get(&r) != Some(&(size, mtime)) {
+                                upsert.insert(root.join(&r));
+                            }
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    if self.live.contains_key(&rel) {
+                        tomb.insert(rel);
+                    } else {
+                        let pre = format!("{rel}/");
+                        tomb.extend(self.live.keys().filter(|k| k.starts_with(&pre)).cloned());
+                    }
+                }
+            }
+        }
+        if upsert.is_empty() && tomb.is_empty() {
+            return Ok(());
+        }
+        let nu = upsert.len();
+        let nt = tomb.len();
+        let mut b: Builder = scan::index_paths(&self.store.cfg, upsert.into_iter().collect());
+        for r in tomb {
+            b.add(Doc::tombstone(r), &[]);
+        }
+        self.store.commit(&mut b)?;
+        for d in &b.docs {
+            if d.flag == DELETED {
+                self.live.remove(&d.path);
+            } else {
+                self.live.insert(d.path.clone(), (d.size, d.mtime));
+            }
+        }
+        self.log(&format!("~{nu} -{nt}"), t);
+        Ok(())
+    }
+}
+
+fn relevant(e: &notify::Result<Event>) -> bool {
+    match e {
+        Err(_) => true,
+        Ok(ev) => ev.need_rescan() || !matches!(ev.kind, EventKind::Access(a) if a != AccessKind::Close(AccessMode::Write)),
+    }
+}
+
+fn is_created(kind: &EventKind) -> bool {
+    matches!(kind, EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_)) | EventKind::Any | EventKind::Other)
+}
+
+pub fn run(dirs: Vec<PathBuf>) -> Result<i32> {
+    let mut store_dirs = Vec::new();
+    if dirs.is_empty() {
+        store_dirs = store::all();
+        if store_dirs.is_empty() {
+            bail!("nothing indexed yet. run: gpp index <dir>");
+        }
+    } else {
+        for d in dirs {
+            let root = d.canonicalize()?;
+            let sd = store::store_dir(&root);
+            if !sd.join("MANIFEST").is_file() {
+                eprintln!("indexing {}", root.display());
+                Store::build(Config::new(root))?;
+            }
+            store_dirs.push(sd);
+        }
+    }
+
+    let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
+    let mut watcher = notify::recommended_watcher(move |res| {
+        let _ = tx.send(res);
+    })?;
+
+    let mut roots = Vec::new();
+    for sd in store_dirs {
+        let store = Store::open(&sd)?;
+        let Some(lock) = store.daemon_lock() else {
+            eprintln!("skip {}: another daemon is watching it", store.cfg.root.display());
+            continue;
+        };
+        if let Err(e) = watcher.watch(&store.cfg.root, RecursiveMode::Recursive) {
+            eprintln!("skip {}: {e}", store.cfg.root.display());
+            continue;
+        }
+        let filter = Filter::new(store.cfg.clone());
+        let mut r = Root { store, live: HashMap::new(), filter, _lock: lock };
+        r.reconcile()?;
+        roots.push(r);
+    }
+    if roots.is_empty() {
+        bail!("nothing to watch");
+    }
+    eprintln!("gpp daemon: watching {} root(s)", roots.len());
+
+    while let Ok(first) = rx.recv() {
+        if !relevant(&first) {
+            continue;
+        }
+        let started = Instant::now();
+        let mut last = started;
+        let mut events = vec![first];
+        loop {
+            let wait = SETTLE.saturating_sub(last.elapsed());
+            if wait.is_zero() || started.elapsed() > MAX_BATCH {
+                break;
+            }
+            match rx.recv_timeout(wait) {
+                Ok(e) => {
+                    if relevant(&e) {
+                        last = Instant::now();
+                        events.push(e);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let mut paths: BTreeMap<PathBuf, bool> = BTreeMap::new();
+        let mut rescan = false;
+        for ev in events {
+            match ev {
+                Err(e) => {
+                    eprintln!("gpp: watcher: {e}");
+                    rescan = true;
+                }
+                Ok(ev) => {
+                    if ev.need_rescan() {
+                        rescan = true;
+                    }
+                    let c = is_created(&ev.kind);
+                    for p in ev.paths {
+                        *paths.entry(p).or_insert(false) |= c;
+                    }
+                }
+            }
+        }
+        for r in roots.iter_mut() {
+            if let Err(e) = r.handle(&paths, rescan) {
+                eprintln!("gpp: {e:#}");
+            }
+        }
+    }
+    Ok(0)
+}

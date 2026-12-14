@@ -1,0 +1,384 @@
+use crate::scan;
+use crate::seg::{self, Builder, Doc, Segment, DELETED};
+use anyhow::{bail, Context, Result};
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Config {
+    pub root: PathBuf,
+    pub hidden: bool,
+    pub no_ignore: bool,
+    pub max_filesize: u64,
+}
+
+impl Config {
+    pub fn new(root: PathBuf) -> Config {
+        Config { root, hidden: false, no_ignore: false, max_filesize: 16 << 20 }
+    }
+
+    fn save(&self, dir: &Path) -> Result<()> {
+        let s = format!(
+            "root={}\nhidden={}\nno_ignore={}\nmax_filesize={}\n",
+            self.root.to_string_lossy(),
+            self.hidden as u8,
+            self.no_ignore as u8,
+            self.max_filesize
+        );
+        let tmp = dir.join("config.tmp");
+        std::fs::write(&tmp, s)?;
+        std::fs::rename(tmp, dir.join("config"))?;
+        Ok(())
+    }
+
+    fn load(dir: &Path) -> Result<Config> {
+        let s = std::fs::read_to_string(dir.join("config")).with_context(|| format!("no config in {}", dir.display()))?;
+        let mut c = Config::new(PathBuf::new());
+        for line in s.lines() {
+            match line.split_once('=') {
+                Some(("root", v)) => c.root = PathBuf::from(v),
+                Some(("hidden", v)) => c.hidden = v == "1",
+                Some(("no_ignore", v)) => c.no_ignore = v == "1",
+                Some(("max_filesize", v)) => c.max_filesize = v.parse().unwrap_or(c.max_filesize),
+                _ => {}
+            }
+        }
+        Ok(c)
+    }
+}
+
+pub fn cache_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("GPP_INDEX_DIR") {
+        return PathBuf::from(d);
+    }
+    if let Some(d) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(d).join("gpp");
+    }
+    if let Some(d) = std::env::var_os("XDG_CACHE_HOME") {
+        return PathBuf::from(d).join("gpp");
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).unwrap_or_default();
+    PathBuf::from(home).join(".cache").join("gpp")
+}
+
+fn fnv(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+pub fn store_dir(root: &Path) -> PathBuf {
+    cache_dir().join(format!("{:016x}", fnv(&root.to_string_lossy())))
+}
+
+pub fn find(target: &Path) -> Option<PathBuf> {
+    target.ancestors().find(|p| store_dir(p).join("MANIFEST").is_file()).map(Path::to_path_buf)
+}
+
+pub fn all() -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(cache_dir()) else { return Vec::new() };
+    let mut v: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.join("MANIFEST").is_file()).collect();
+    v.sort();
+    v
+}
+
+pub struct Delta {
+    pub added: usize,
+    pub changed: usize,
+    pub removed: usize,
+    pub secs: f64,
+}
+
+pub struct BuildReport {
+    pub files: usize,
+    pub skipped: usize,
+    pub bytes: u64,
+    pub write: seg::WriteStats,
+    pub secs: f64,
+}
+
+pub struct Store {
+    pub dir: PathBuf,
+    pub cfg: Config,
+    pub segs: Vec<Segment>,
+}
+
+fn read_manifest(dir: &Path) -> Result<Vec<String>> {
+    Ok(std::fs::read_to_string(dir.join("MANIFEST"))?.lines().filter(|l| !l.is_empty()).map(String::from).collect())
+}
+
+fn write_manifest(dir: &Path, names: &[String]) -> Result<()> {
+    let tmp = dir.join("MANIFEST.tmp");
+    std::fs::write(&tmp, names.join("\n") + "\n")?;
+    std::fs::rename(tmp, dir.join("MANIFEST"))?;
+    Ok(())
+}
+
+fn load_segs(dir: &Path) -> Result<Vec<Segment>> {
+    let mut last = None;
+    for _ in 0..10 {
+        let names = read_manifest(dir)?;
+        match names.iter().map(|n| Segment::open(&dir.join(n))).collect::<Result<Vec<_>>>() {
+            Ok(v) => return Ok(v),
+            Err(e) => last = Some(e),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Err(last.unwrap())
+}
+
+fn next_name(dir: &Path) -> String {
+    let max = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    n.strip_prefix("seg-")?.split('.').next()?.parse::<u64>().ok()
+                })
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    format!("seg-{:010}.gpp", max + 1)
+}
+
+fn lock_file(path: &Path) -> Result<File> {
+    Ok(File::options().read(true).write(true).create(true).truncate(false).open(path)?)
+}
+
+impl Store {
+    pub fn open(dir: &Path) -> Result<Store> {
+        let cfg = Config::load(dir)?;
+        let segs = load_segs(dir)?;
+        Ok(Store { dir: dir.to_path_buf(), cfg, segs })
+    }
+
+    pub fn open_root(root: &Path) -> Result<Store> {
+        Store::open(&store_dir(root))
+    }
+
+    pub fn build(cfg: Config) -> Result<(Store, BuildReport)> {
+        let start = Instant::now();
+        if !cfg.root.is_dir() {
+            bail!("{} is not a directory", cfg.root.display());
+        }
+        let dir = store_dir(&cfg.root);
+        std::fs::create_dir_all(&dir)?;
+        let lock = lock_file(&dir.join("write.lock"))?;
+        lock.lock()?;
+        let mut parts = scan::full(&cfg);
+        let mut files = 0;
+        let mut skipped = 0;
+        let mut bytes = 0;
+        for d in parts.iter().flat_map(|p| p.docs.iter()) {
+            if d.flag == seg::LIVE {
+                files += 1;
+                bytes += d.size;
+            } else {
+                skipped += 1;
+            }
+        }
+        let name = next_name(&dir);
+        let write = seg::write_builders(&dir.join(&name), &mut parts)?;
+        cfg.save(&dir)?;
+        write_manifest(&dir, &[name])?;
+        let mut store = Store { dir, cfg, segs: Vec::new() };
+        store.reload()?;
+        store.gc();
+        Ok((store, BuildReport { files, skipped, bytes, write, secs: start.elapsed().as_secs_f64() }))
+    }
+
+    pub fn reload(&mut self) -> Result<()> {
+        self.segs = load_segs(&self.dir)?;
+        Ok(())
+    }
+
+    pub fn daemon_running(&self) -> bool {
+        match lock_file(&self.dir.join("daemon.lock")) {
+            Ok(f) => f.try_lock().is_err(),
+            Err(_) => false,
+        }
+    }
+
+    pub fn daemon_lock(&self) -> Option<File> {
+        let f = lock_file(&self.dir.join("daemon.lock")).ok()?;
+        f.try_lock().ok()?;
+        Some(f)
+    }
+
+    pub fn age(&self) -> Duration {
+        std::fs::metadata(self.dir.join("MANIFEST"))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| SystemTime::now().duration_since(t).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn live(&self) -> HashMap<String, (u64, i64)> {
+        let mut seen: HashMap<String, Option<(u64, i64)>> = HashMap::new();
+        for s in self.segs.iter().rev() {
+            for id in 0..s.ndocs as u32 {
+                let d = s.doc(id);
+                if !seen.contains_key(d.path) {
+                    let v = if d.flag == DELETED { None } else { Some((d.size, d.mtime)) };
+                    seen.insert(d.path.to_string(), v);
+                }
+            }
+        }
+        seen.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).collect()
+    }
+
+    pub fn live_files(&self) -> usize {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut n = 0;
+        for s in self.segs.iter().rev() {
+            for id in 0..s.ndocs as u32 {
+                let d = s.doc(id);
+                if seen.insert(d.path) && d.flag == seg::LIVE {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    pub fn commit(&mut self, b: &mut Builder) -> Result<()> {
+        let lock = lock_file(&self.dir.join("write.lock"))?;
+        lock.lock()?;
+        self.reload()?;
+        let name = next_name(&self.dir);
+        seg::write_builders(&self.dir.join(&name), std::slice::from_mut(b))?;
+        let mut names = read_manifest(&self.dir)?;
+        names.push(name);
+        write_manifest(&self.dir, &names)?;
+        self.reload()?;
+        if self.should_merge() {
+            self.merge_locked()?;
+        }
+        self.gc();
+        Ok(())
+    }
+
+    fn should_merge(&self) -> bool {
+        if self.segs.len() < 2 {
+            return false;
+        }
+        let base = self.segs[0].ndocs;
+        let delta: usize = self.segs[1..].iter().map(|s| s.ndocs).sum();
+        self.segs.len() > 8 || delta > (base / 10).max(2000)
+    }
+
+    fn merge_locked(&mut self) -> Result<()> {
+        let n = self.segs.len();
+        if n < 2 {
+            return Ok(());
+        }
+        let mut keep: Vec<Vec<bool>> = vec![Vec::new(); n];
+        let mut shadow: HashSet<String> = HashSet::new();
+        for si in (0..n).rev() {
+            let s = &self.segs[si];
+            let mut k = vec![false; s.ndocs];
+            for id in 0..s.ndocs as u32 {
+                let d = s.doc(id);
+                k[id as usize] = d.flag != DELETED && !shadow.contains(d.path);
+            }
+            if si > 0 {
+                for id in 0..s.ndocs as u32 {
+                    shadow.insert(s.doc(id).path.to_string());
+                }
+            }
+            keep[si] = k;
+        }
+
+        let mut docs: Vec<Doc> = Vec::new();
+        let mut maps: Vec<Vec<u32>> = Vec::with_capacity(n);
+        for (si, s) in self.segs.iter().enumerate() {
+            let mut m = vec![u32::MAX; s.ndocs];
+            for id in 0..s.ndocs as u32 {
+                if keep[si][id as usize] {
+                    m[id as usize] = docs.len() as u32;
+                    let d = s.doc(id);
+                    docs.push(Doc { path: d.path.to_string(), size: d.size, mtime: d.mtime, flag: d.flag });
+                }
+            }
+            maps.push(m);
+        }
+
+        let mut tris: Vec<u32> = self.segs.iter().flat_map(|s| (0..s.ntri).map(move |i| s.trigram_at(i))).collect();
+        tris.sort_unstable();
+        tris.dedup();
+        let segs = &self.segs;
+        let maps = &maps;
+        let postings = tris.into_iter().map(move |t| {
+            let mut v = Vec::new();
+            for (si, s) in segs.iter().enumerate() {
+                for id in s.postings(t) {
+                    let m = maps[si][id as usize];
+                    if m != u32::MAX {
+                        v.push(m);
+                    }
+                }
+            }
+            (t, v)
+        });
+
+        let name = next_name(&self.dir);
+        let refs: Vec<&Doc> = docs.iter().collect();
+        seg::write(&self.dir.join(&name), &refs, postings)?;
+        write_manifest(&self.dir, &[name])?;
+        self.reload()?;
+        Ok(())
+    }
+
+    fn gc(&self) {
+        let Ok(names) = read_manifest(&self.dir) else { return };
+        let Ok(rd) = std::fs::read_dir(&self.dir) else { return };
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n.starts_with("seg-") && !names.contains(&n) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+
+    pub fn reconcile(&mut self) -> Result<Delta> {
+        let start = Instant::now();
+        let live = self.live();
+        let found = scan::stat_walk(&self.cfg, &self.cfg.root);
+        let mut present: HashSet<String> = HashSet::with_capacity(found.len());
+        let mut todo = Vec::new();
+        let mut added = 0;
+        let mut changed = 0;
+        for (rel, size, mtime) in found {
+            match live.get(&rel) {
+                Some(&(s, m)) if s == size && m == mtime => {}
+                Some(_) => {
+                    changed += 1;
+                    todo.push(self.cfg.root.join(&rel));
+                }
+                None => {
+                    added += 1;
+                    todo.push(self.cfg.root.join(&rel));
+                }
+            }
+            present.insert(rel);
+        }
+        let mut b = scan::index_paths(&self.cfg, todo);
+        let mut removed = 0;
+        for k in live.keys() {
+            if !present.contains(k) {
+                b.add(Doc::tombstone(k.clone()), &[]);
+                removed += 1;
+            }
+        }
+        if !b.docs.is_empty() {
+            self.commit(&mut b)?;
+        }
+        Ok(Delta { added, changed, removed, secs: start.elapsed().as_secs_f64() })
+    }
+}
