@@ -25,6 +25,14 @@ same -n -P 'struct (\w+) \*\1\b' mm
 same -n -U 'kmem_cache_alloc_node\([^)]*\n' mm
 same -n -l -v 'a' Documentation/admin-guide
 same -n kmem_cache_alloc_node mm include
+same -n -r 'KMEM($0)' kmem_cache_alloc_node
+same -n -o -r '$1' 'kmem_cache_(\w+)_node'
+a=$(rg --files </dev/null | LC_ALL=C sort | md5sum | cut -c1-8); b=$($G --files </dev/null | LC_ALL=C sort | md5sum | cut -c1-8)
+[ "$a" = "$b" ] && echo "ok    --files $(rg --files </dev/null | wc -l) files" || { echo "FAIL  --files rg=$a gpp=$b"; fail=1; }
+a=$(rg --files -t c mm </dev/null | LC_ALL=C sort | md5sum | cut -c1-8); b=$($G --files -t c mm </dev/null | LC_ALL=C sort | md5sum | cut -c1-8)
+[ "$a" = "$b" ] && echo "ok    --files -t c mm" || { echo "FAIL  --files -t c mm"; fail=1; }
+o=$($G -q kmem_cache_alloc_node </dev/null); e1=$?; $G -q thisStringDoesNotExistAnywhere123 </dev/null; e2=$?
+[ -z "$o" ] && [ $e1 = 0 ] && [ $e2 = 1 ] && echo "ok    -q exit codes 0/1, no output" || { echo "FAIL  -q ($e1/$e2 '$o')"; fail=1; }
 a=$(cat mm/slub.c | rg -n kmem_cache_alloc_node | md5sum | cut -c1-8); b=$(cat mm/slub.c | $G kmem_cache_alloc_node | md5sum | cut -c1-8)
 [ "$a" = "$b" ] && echo "ok    stdin pipe" || { echo "FAIL  stdin pipe"; fail=1; }
 a=$(rg --json kmem_cache_alloc_node mm/slub.c | rg -c '"type":"match"'); b=$($G --json kmem_cache_alloc_node mm/slub.c | rg -c '"type":"match"')

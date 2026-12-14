@@ -19,7 +19,8 @@ use store::{Config, Store};
     after_help = "commands:\n  gpp index <dir>      build or refresh the index for a folder\n  gpp daemon [dir...]  keep indexes live while files change\n  gpp list             show indexed folders\n  gpp replace <pattern> <replacement> [path...]  rewrite matches in place"
 )]
 pub struct SearchArgs {
-    pub pattern: String,
+    #[arg(required_unless_present = "files")]
+    pub pattern: Option<String>,
     pub paths: Vec<PathBuf>,
     #[arg(short = 'i', long)]
     pub ignore_case: bool,
@@ -41,6 +42,12 @@ pub struct SearchArgs {
     pub count: bool,
     #[arg(short = 'o', long)]
     pub only_matching: bool,
+    #[arg(short = 'q', long, help = "print nothing, exit 0 on the first match")]
+    pub quiet: bool,
+    #[arg(short = 'r', long, value_name = "TEXT", help = "show matches replaced with TEXT ($1, ${name} work), files are not changed")]
+    pub replace: Option<String>,
+    #[arg(long, help = "list the files that would be searched, from the index when there is one")]
+    pub files: bool,
     #[arg(short = 'm', long, value_name = "NUM")]
     pub max_count: Option<u64>,
     #[arg(short = 'A', long, value_name = "NUM")]

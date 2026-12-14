@@ -31,6 +31,8 @@ fn ago(d: Duration) -> String {
 }
 
 struct Opts {
+    quiet: bool,
+    replace: Option<Vec<u8>>,
     color: bool,
     heading: bool,
     line_number: bool,
@@ -55,7 +57,9 @@ impl Opts {
         };
         let ctx = a.context.unwrap_or(0);
         Opts {
-            color: color && !a.json,
+            quiet: a.quiet,
+            replace: a.replace.as_ref().map(|r| r.as_bytes().to_vec()),
+            color: color && !a.json && !a.quiet,
             heading: if a.no_heading { false } else { a.heading || tty },
             line_number: !a.no_line_number,
             files_only: a.files_with_matches,
@@ -103,6 +107,15 @@ fn feed<M: Matcher, S: Sink>(s: &mut Searcher, m: &M, src: Src, sink: &mut S) {
 fn search_one<M: Matcher, W: WriteColor>(o: &Opts, w: W, m: &M, src: Src, shown: &Path) -> (W, bool) {
     let mut s = o.searcher();
     let stdin = matches!(src, Src::Stdin);
+    if o.quiet {
+        let mut p = SummaryBuilder::new().kind(SummaryKind::Quiet).build(w);
+        let hit = {
+            let mut sink = p.sink(m);
+            feed(&mut s, m, src, &mut sink);
+            sink.has_match()
+        };
+        return (p.into_inner(), hit);
+    }
     if o.json {
         let mut p = JSONBuilder::new().build(w);
         let hit = if stdin {
@@ -135,6 +148,7 @@ fn search_one<M: Matcher, W: WriteColor>(o: &Opts, w: W, m: &M, src: Src, shown:
         .heading(o.heading && !stdin)
         .path(!stdin)
         .only_matching(o.only_matching)
+        .replacement(o.replace.clone())
         .build(w);
     let hit = if stdin {
         let mut sink = p.sink(m);
@@ -222,6 +236,9 @@ impl Out {
             (w.into_inner(), h)
         };
         if hit {
+            if self.o.quiet {
+                std::process::exit(0);
+            }
             self.hits.fetch_add(1, Ordering::Relaxed);
         }
         if !buf.is_empty() {
@@ -270,8 +287,12 @@ fn stdin_readable() -> bool {
 }
 
 pub fn run(args: SearchArgs) -> Result<i32> {
-    let ci = args.ignore_case || (args.smart_case && !has_upper(&args.pattern));
-    let mut pattern = if args.fixed_strings { regex_syntax::escape(&args.pattern) } else { args.pattern.clone() };
+    if args.files {
+        return list_files(&args);
+    }
+    let raw = args.pattern.clone().unwrap_or_default();
+    let ci = args.ignore_case || (args.smart_case && !has_upper(&raw));
+    let mut pattern = if args.fixed_strings { regex_syntax::escape(&raw) } else { raw.clone() };
     let parse = |p: &str| ParserBuilder::new().case_insensitive(ci).build().parse(p);
 
     let query = if args.pcre2 {
@@ -283,7 +304,7 @@ pub fn run(args: SearchArgs) -> Result<i32> {
         match parse(&pattern) {
             Ok(h) => plan(&h),
             Err(e) => {
-                let literal = regex_syntax::escape(&args.pattern);
+                let literal = regex_syntax::escape(&raw);
                 let Ok(h) = parse(&literal) else { return Err(e.into()) };
                 eprintln!("gpp: not a valid regex, searching it as plain text (-F)");
                 pattern = literal;
@@ -335,6 +356,58 @@ fn go<M: Matcher + Sync>(args: &SearchArgs, query: Query, m: M) -> Result<i32> {
         search_target(args, &query, &m, &filter, &out, &target, t0)?;
     }
     Ok(code(&out))
+}
+
+fn list_files(args: &SearchArgs) -> Result<i32> {
+    let filter = Filter::new(&args.glob, &args.types, &args.types_not)?;
+    let mut paths: Vec<PathBuf> = args.pattern.iter().map(PathBuf::from).collect();
+    paths.extend(args.paths.iter().cloned());
+    if paths.is_empty() {
+        paths.push(PathBuf::from("."));
+    }
+    let cwd = std::env::current_dir().ok().and_then(|c| c.canonicalize().ok());
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    let mut n = 0usize;
+    for p in &paths {
+        let target = p.canonicalize().with_context(|| format!("can't open {}", p.display()))?;
+        let files = if target.is_file() {
+            vec![target.clone()]
+        } else if let Some(root) = store::find(&target) {
+            let st = Store::open_root(&root)?;
+            all_indexed(&st, &target)
+        } else {
+            walk_files(&target, &filter)
+        };
+        for f in files.iter().filter(|f| filter.allows(f)) {
+            let shown = cwd.as_ref().and_then(|c| f.strip_prefix(c).ok()).unwrap_or(f);
+            let r = out.write_all(shown.as_os_str().as_encoded_bytes()).and_then(|_| out.write_all(b"\n"));
+            if let Err(e) = r {
+                if e.kind() == std::io::ErrorKind::BrokenPipe {
+                    std::process::exit(0);
+                }
+                return Err(e.into());
+            }
+            n += 1;
+        }
+    }
+    let _ = out.flush();
+    Ok(if n > 0 { 0 } else { 1 })
+}
+
+fn all_indexed(st: &Store, target: &Path) -> Vec<PathBuf> {
+    let sub = target.strip_prefix(&st.cfg.root).unwrap_or(Path::new("")).to_string_lossy().replace('\\', "/");
+    let in_sub = |p: &str| sub.is_empty() || p == sub || (p.starts_with(&sub) && p.as_bytes().get(sub.len()) == Some(&b'/'));
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut out = Vec::new();
+    for seg in st.segs.iter().rev() {
+        for id in 0..seg.ndocs as u32 {
+            let d = seg.doc(id);
+            if seen.insert(d.path) && d.flag != crate::seg::DELETED && in_sub(d.path) {
+                out.push(st.cfg.root.join(d.path));
+            }
+        }
+    }
+    out
 }
 
 fn code(out: &Out) -> i32 {
