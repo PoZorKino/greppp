@@ -42,6 +42,17 @@ linux kernel, 97k files, 1.6 GB of text, nvme, 16 cores:
 
 same lines as rg on every query. index: 2.3 s cold, 1.3 s warm, 152 MB, ~600 MB peak RAM (`--mem-mb` caps it). cold means `echo 3 > /proc/sys/vm/drop_caches` before each run, see `tests/cold.sh`.
 
+### chromium
+
+chromium + linux + ffmpeg in one index, 587k files: indexed in 11 s. searching `g_time_ticks_now_function` in the chromium checkout (523k files):
+
+| | rg | gpp |
+|---|---|---|
+| cold cache | 7203 ms, 64 MB RAM | 181 ms, 26 MB RAM |
+| warm | ~430 ms | 14 ms |
+
+the index narrows 523k files down to 98 candidates, 8 of them match.
+
 ### vs zoekt
 
 same kernel, zoekt `zoekt-index -parallelism 16 -disable_ctags`, searched with the `zoekt` cli:
