@@ -1,4 +1,5 @@
 #!/bin/sh
+export GPP_NO_DAEMON=1
 DIR=${1:-$HOME/bench/linux}
 Q=${2:-kmem_cache_alloc_node}
 G=${GPP:-$(dirname "$0")/../target/release/gpp}

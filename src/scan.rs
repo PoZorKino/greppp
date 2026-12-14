@@ -59,7 +59,7 @@ pub fn threads() -> usize {
         return n;
     }
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    (cores * 2).clamp(8, 32)
+    cores.clamp(4, 32)
 }
 
 pub fn rel_string(root: &Path, p: &Path) -> String {
@@ -113,15 +113,25 @@ pub fn read_into(b: &mut Builder, root: &Path, abs: &Path, max: u64, set: &mut T
     if (&mut f).take(BINARY_PROBE as u64).read_to_end(buf).is_err() {
         return false;
     }
-    if buf.contains(&0) {
+    let utf16 = buf.starts_with(&[0xFF, 0xFE]) || buf.starts_with(&[0xFE, 0xFF]);
+    if buf.contains(&0) && !utf16 {
         b.add(Doc { path, size, mtime, flag: SKIPPED }, &[]);
         return true;
     }
     if f.read_to_end(buf).is_err() {
         return false;
     }
-    set.feed(buf, b);
+    if utf16 {
+        let enc = if buf[0] == 0xFF { encoding_rs::UTF_16LE } else { encoding_rs::UTF_16BE };
+        let (text, _) = enc.decode_with_bom_removal(buf);
+        set.feed(text.as_bytes(), b);
+    } else {
+        set.feed(buf, b);
+    }
     b.add(Doc { path, size, mtime, flag: LIVE }, &[]);
+    if buf.capacity() > 4 << 20 {
+        *buf = Vec::new();
+    }
     true
 }
 

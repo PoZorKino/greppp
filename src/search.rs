@@ -31,6 +31,10 @@ fn ago(d: Duration) -> String {
 }
 
 struct Opts {
+    text: bool,
+    encoding: Option<grep_searcher::Encoding>,
+    pre: Option<String>,
+    sort: Option<String>,
     quiet: bool,
     replace: Option<Vec<u8>>,
     color: bool,
@@ -57,6 +61,10 @@ impl Opts {
         };
         let ctx = a.context.unwrap_or(0);
         Opts {
+            text: a.text,
+            encoding: a.encoding.as_deref().filter(|e| *e != "auto").and_then(|e| grep_searcher::Encoding::new(e).ok()),
+            pre: a.pre.clone(),
+            sort: a.sort.clone().filter(|s| s != "none"),
             quiet: a.quiet,
             replace: a.replace.as_ref().map(|r| r.as_bytes().to_vec()),
             color: color && !a.json && !a.quiet,
@@ -77,7 +85,8 @@ impl Opts {
     fn searcher(&self) -> Searcher {
         SearcherBuilder::new()
             .line_number(self.line_number && !self.files_only && !self.count)
-            .binary_detection(BinaryDetection::quit(0))
+            .binary_detection(if self.text { BinaryDetection::none() } else { BinaryDetection::quit(0) })
+            .encoding(self.encoding.clone())
             .invert_match(self.invert)
             .multi_line(self.multiline)
             .before_context(self.before)
@@ -97,10 +106,17 @@ enum Src<'a> {
     Stdin,
 }
 
-fn feed<M: Matcher, S: Sink>(s: &mut Searcher, m: &M, src: Src, sink: &mut S) {
-    let _ = match src {
-        Src::File(p) => s.search_path(m, p, sink),
-        Src::Stdin => s.search_reader(m, std::io::stdin().lock(), sink),
+fn feed<M: Matcher, S: Sink>(s: &mut Searcher, m: &M, src: Src, pre: Option<&str>, sink: &mut S) {
+    let _ = match (src, pre) {
+        (Src::File(p), Some(cmd)) => {
+            let out = std::process::Command::new(cmd).arg(p).stdin(std::process::Stdio::null()).output();
+            match out {
+                Ok(o) => s.search_slice(m, &o.stdout, sink),
+                Err(_) => return,
+            }
+        }
+        (Src::File(p), None) => s.search_path(m, p, sink),
+        (Src::Stdin, _) => s.search_reader(m, std::io::stdin().lock(), sink),
     };
 }
 
@@ -111,7 +127,7 @@ fn search_one<M: Matcher, W: WriteColor>(o: &Opts, w: W, m: &M, src: Src, shown:
         let mut p = SummaryBuilder::new().kind(SummaryKind::Quiet).build(w);
         let hit = {
             let mut sink = p.sink(m);
-            feed(&mut s, m, src, &mut sink);
+            feed(&mut s, m, src, o.pre.as_deref(), &mut sink);
             sink.has_match()
         };
         return (p.into_inner(), hit);
@@ -120,11 +136,11 @@ fn search_one<M: Matcher, W: WriteColor>(o: &Opts, w: W, m: &M, src: Src, shown:
         let mut p = JSONBuilder::new().build(w);
         let hit = if stdin {
             let mut sink = p.sink(m);
-            feed(&mut s, m, src, &mut sink);
+            feed(&mut s, m, src, o.pre.as_deref(), &mut sink);
             sink.has_match()
         } else {
             let mut sink = p.sink_with_path(m, shown);
-            feed(&mut s, m, src, &mut sink);
+            feed(&mut s, m, src, o.pre.as_deref(), &mut sink);
             sink.has_match()
         };
         return (p.into_inner(), hit);
@@ -134,11 +150,11 @@ fn search_one<M: Matcher, W: WriteColor>(o: &Opts, w: W, m: &M, src: Src, shown:
         let mut p = SummaryBuilder::new().kind(kind).color_specs(ColorSpecs::default_with_color()).build(w);
         let hit = if stdin && o.count {
             let mut sink = p.sink(m);
-            feed(&mut s, m, src, &mut sink);
+            feed(&mut s, m, src, o.pre.as_deref(), &mut sink);
             sink.has_match()
         } else {
             let mut sink = p.sink_with_path(m, shown);
-            feed(&mut s, m, src, &mut sink);
+            feed(&mut s, m, src, o.pre.as_deref(), &mut sink);
             sink.has_match()
         };
         return (p.into_inner(), hit);
@@ -152,11 +168,11 @@ fn search_one<M: Matcher, W: WriteColor>(o: &Opts, w: W, m: &M, src: Src, shown:
         .build(w);
     let hit = if stdin {
         let mut sink = p.sink(m);
-        feed(&mut s, m, src, &mut sink);
+        feed(&mut s, m, src, o.pre.as_deref(), &mut sink);
         sink.has_match()
     } else {
         let mut sink = p.sink_with_path(m, shown);
-        feed(&mut s, m, src, &mut sink);
+        feed(&mut s, m, src, o.pre.as_deref(), &mut sink);
         sink.has_match()
     };
     (p.into_inner(), hit)
@@ -286,13 +302,39 @@ fn stdin_readable() -> bool {
     }
 }
 
-pub fn run(args: SearchArgs) -> Result<i32> {
+fn join(parts: &[String], fixed: bool) -> String {
+    let esc: Vec<String> = parts.iter().map(|p| if fixed { regex_syntax::escape(p) } else { p.clone() }).collect();
+    if esc.len() == 1 {
+        esc[0].clone()
+    } else {
+        esc.iter().map(|p| format!("(?:{p})")).collect::<Vec<_>>().join("|")
+    }
+}
+
+pub fn run(mut args: SearchArgs) -> Result<i32> {
     if args.files {
         return list_files(&args);
     }
-    let raw = args.pattern.clone().unwrap_or_default();
+    let mut parts: Vec<String> = args.regexp.clone();
+    for f in &args.pattern_file {
+        let text = if f.as_os_str() == "-" {
+            std::io::read_to_string(std::io::stdin())?
+        } else {
+            std::fs::read_to_string(f).with_context(|| format!("can't read {}", f.display()))?
+        };
+        parts.extend(text.lines().filter(|l| !l.is_empty()).map(String::from));
+    }
+    if parts.is_empty() {
+        parts.push(args.pattern.clone().unwrap_or_default());
+    } else if let Some(p) = args.pattern.take() {
+        args.paths.insert(0, PathBuf::from(p));
+    }
+    if parts.is_empty() {
+        return Ok(1);
+    }
+    let raw = parts.join("\n");
     let ci = args.ignore_case || (args.smart_case && !has_upper(&raw));
-    let mut pattern = if args.fixed_strings { regex_syntax::escape(&raw) } else { raw.clone() };
+    let mut pattern = join(&parts, args.fixed_strings);
     let parse = |p: &str| ParserBuilder::new().case_insensitive(ci).build().parse(p);
 
     let query = if args.pcre2 {
@@ -304,7 +346,7 @@ pub fn run(args: SearchArgs) -> Result<i32> {
         match parse(&pattern) {
             Ok(h) => plan(&h),
             Err(e) => {
-                let literal = regex_syntax::escape(&raw);
+                let literal = join(&parts, true);
                 let Ok(h) = parse(&literal) else { return Err(e.into()) };
                 eprintln!("gpp: not a valid regex, searching it as plain text (-F)");
                 pattern = literal;
@@ -312,7 +354,8 @@ pub fn run(args: SearchArgs) -> Result<i32> {
             }
         }
     };
-    let query = if args.invert_match { Query::All } else { query };
+    let odd_encoding = args.encoding.as_deref().map(|e| !matches!(e.to_ascii_lowercase().as_str(), "auto" | "utf-8" | "utf8")).unwrap_or(false);
+    let query = if args.invert_match || args.pre.is_some() || odd_encoding { Query::All } else { query };
 
     if args.pcre2 {
         #[cfg(feature = "pcre2")]
@@ -344,7 +387,7 @@ fn go<M: Matcher + Sync>(args: &SearchArgs, query: Query, m: M) -> Result<i32> {
     let t0 = Instant::now();
     let out = Out {
         o: Opts::new(args),
-        cwd: std::env::current_dir().ok().and_then(|c| c.canonicalize().ok()),
+        cwd: std::env::current_dir().ok().and_then(|c| crate::store::canon(&c).ok()),
         hits: AtomicUsize::new(0),
         printed: AtomicBool::new(false),
         lock: Mutex::new(()),
@@ -358,7 +401,7 @@ fn go<M: Matcher + Sync>(args: &SearchArgs, query: Query, m: M) -> Result<i32> {
     let filter = Filter::new(&args.glob, &args.types, &args.types_not)?;
     let paths = if args.paths.is_empty() { vec![PathBuf::from(".")] } else { args.paths.clone() };
     for p in &paths {
-        let target = p.canonicalize().with_context(|| format!("can't open {}", p.display()))?;
+        let target = crate::store::canon(&p).with_context(|| format!("can't open {}", p.display()))?;
         search_target(args, &query, &m, &filter, &out, &target, t0)?;
     }
     Ok(code(&out))
@@ -371,11 +414,11 @@ fn list_files(args: &SearchArgs) -> Result<i32> {
     if paths.is_empty() {
         paths.push(PathBuf::from("."));
     }
-    let cwd = std::env::current_dir().ok().and_then(|c| c.canonicalize().ok());
+    let cwd = std::env::current_dir().ok().and_then(|c| crate::store::canon(&c).ok());
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     let mut n = 0usize;
     for p in &paths {
-        let target = p.canonicalize().with_context(|| format!("can't open {}", p.display()))?;
+        let target = crate::store::canon(&p).with_context(|| format!("can't open {}", p.display()))?;
         let files = if target.is_file() {
             vec![target.clone()]
         } else if let Some(root) = store::find(&target) {
@@ -452,17 +495,28 @@ fn search_target<M: Matcher + Sync>(
     if args.fresh {
         let d = st.reconcile()?;
         fresh_note = format!("fresh  +{} ~{} -{} in {:.1} ms\n", d.added, d.changed, d.removed, d.secs * 1000.0);
-    } else if std::io::stderr().is_terminal() && st.age() > Duration::from_secs(60) && !st.daemon_running() {
+    } else if std::io::stderr().is_terminal()
+        && std::env::var_os("GPP_NO_DAEMON").is_some()
+        && st.age() > Duration::from_secs(60)
+        && !st.daemon_running()
+    {
         eprintln!("gpp: no daemon running, index is {} old. run `gpp daemon` or pass --fresh", ago(st.age()));
     }
 
-    let mut full: Vec<PathBuf> = indexed_candidates(&st, query, target).into_iter().filter(|p| filter.allows(p)).collect();
+    let with_skipped = out.o.text || out.o.pre.is_some() || (matches!(query, Query::All) && args.encoding.is_some());
+    let mut full: Vec<PathBuf> =
+        indexed_candidates(&st, query, target, with_skipped).into_iter().filter(|p| filter.allows(p)).collect();
     let t_plan = t0.elapsed();
 
-    if out.o.heading || out.o.before + out.o.after > 0 {
-        full.sort();
+    if out.o.sort.is_some() {
+        sort_paths(&mut full, out.o.sort.as_deref());
+        full.iter().for_each(|p| out.search(m, Src::File(p)));
+    } else {
+        if out.o.heading || out.o.before + out.o.after > 0 {
+            full.sort();
+        }
+        full.par_iter().for_each(|p| out.search(m, Src::File(p)));
     }
-    full.par_iter().for_each(|p| out.search(m, Src::File(p)));
 
     if args.stats {
         eprintln!(
@@ -478,7 +532,23 @@ fn search_target<M: Matcher + Sync>(
     Ok(())
 }
 
-pub(crate) fn indexed_candidates(st: &Store, query: &Query, target: &Path) -> Vec<PathBuf> {
+fn sort_paths(v: &mut [PathBuf], how: Option<&str>) {
+    match how {
+        Some("modified") => {
+            let mut keyed: Vec<(std::time::SystemTime, PathBuf)> = v
+                .iter()
+                .map(|p| (std::fs::metadata(p).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH), p.clone()))
+                .collect();
+            keyed.sort();
+            for (slot, (_, p)) in v.iter_mut().zip(keyed) {
+                *slot = p;
+            }
+        }
+        _ => v.sort(),
+    }
+}
+
+pub(crate) fn indexed_candidates(st: &Store, query: &Query, target: &Path, with_skipped: bool) -> Vec<PathBuf> {
     let sub = target.strip_prefix(&st.cfg.root).unwrap_or(Path::new("")).to_string_lossy().replace('\\', "/");
     let in_sub = |p: &str| sub.is_empty() || p == sub || (p.starts_with(&sub) && p.as_bytes().get(sub.len()) == Some(&b'/'));
     let mut cands: Vec<PathBuf> = Vec::new();
@@ -493,6 +563,14 @@ pub(crate) fn indexed_candidates(st: &Store, query: &Query, target: &Path) -> Ve
             let d = seg.doc(id);
             if d.flag == LIVE && !shadow.contains(d.path) && in_sub(d.path) {
                 cands.push(st.cfg.root.join(d.path));
+            }
+        }
+        if with_skipped {
+            for id in 0..seg.ndocs as u32 {
+                let d = seg.doc(id);
+                if d.flag == crate::seg::SKIPPED && !shadow.contains(d.path) && in_sub(d.path) {
+                    cands.push(st.cfg.root.join(d.path));
+                }
             }
         }
         if si > 0 {
@@ -527,6 +605,12 @@ pub(crate) fn walk_files(target: &Path, filter: &Filter) -> Vec<PathBuf> {
 fn plain_scan<M: Matcher + Sync>(target: &Path, m: &M, filter: &Filter, out: &Out) {
     if target.is_file() {
         out.search(m, Src::File(target));
+        return;
+    }
+    if out.o.sort.is_some() {
+        let mut files = walk_files(target, filter);
+        sort_paths(&mut files, out.o.sort.as_deref());
+        files.iter().for_each(|p| out.search(m, Src::File(p)));
         return;
     }
     let cfg = store::Config::new(target.to_path_buf());

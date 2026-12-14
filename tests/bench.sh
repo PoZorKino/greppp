@@ -1,4 +1,5 @@
 #!/bin/sh
+export GPP_NO_DAEMON=1
 cd "$1"
 RG=${RG:-rg}
 GPP=${GPP:-gpp}

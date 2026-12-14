@@ -1,4 +1,5 @@
 #!/bin/sh
+export GPP_NO_DAEMON=1
 G=${GPP:-$(realpath "$(dirname "$0")/../target/release/gpp")}
 REPO=${1:-$HOME/bench/linux}
 W=$(mktemp -d)
@@ -11,7 +12,7 @@ fsm() { git status --porcelain=v1 -uall | LC_ALL=C sort; }
 same() { a=$(plain | md5sum); b=$(fsm | md5sum); if [ "$a" = "$b" ]; then echo "ok    $1 ($(plain | wc -l) lines)"; else echo "FAIL  $1"; diff <(plain) <(fsm) | head -5; fail=1; fi; }
 ms() { s=$(date +%s%N); "$@" >/dev/null 2>&1; echo $(( ($(date +%s%N)-s)/1000000 )); }
 
-$G fsmonitor --install 2>&1 | head -1
+$G fsmonitor --install --hook 2>&1 | head -1
 $G daemon 2>$W/daemon.log &
 D=$!
 for i in $(seq 100); do grep -q "names live" $W/daemon.log && break; sleep 0.1; done

@@ -1,4 +1,5 @@
 #!/bin/sh
+export GPP_NO_DAEMON=1
 G=${GPP:-$(realpath "$(dirname "$0")/../target/release/gpp")}
 cd "${1:-$HOME/bench/linux}" || exit 1
 fail=0
@@ -26,6 +27,15 @@ same -n -U 'kmem_cache_alloc_node\([^)]*\n' mm
 same -n -l -v 'a' Documentation/admin-guide
 same -n kmem_cache_alloc_node mm include
 same -n -r 'KMEM($0)' kmem_cache_alloc_node
+same -n -e kmem_cache_alloc_node -e kmem_cache_free_bulk
+same -n -F -e 'a->b' -e 'skb->len' net/ipv4
+printf 'kmem_cache_alloc_node\nvmalloc_node\n' > /tmp/gpp-parity-patterns.txt
+same -n -f /tmp/gpp-parity-patterns.txt mm
+same -n -a -l 'PNG'
+same -n --pre cat kmem_cache_alloc_node mm
+same -n -E latin1 kmem_cache_alloc_node mm
+a=$(rg -n --no-heading --color never --sort path kmem_cache_alloc_node </dev/null | md5sum | cut -c1-8); b=$($G -n --no-heading --color never --sort path kmem_cache_alloc_node </dev/null | md5sum | cut -c1-8)
+[ "$a" = "$b" ] && echo "ok    --sort path, exact order" || { echo "FAIL  --sort path"; fail=1; }
 same -n -o -r '$1' 'kmem_cache_(\w+)_node'
 a=$(rg --files </dev/null | LC_ALL=C sort | md5sum | cut -c1-8); b=$($G --files </dev/null | LC_ALL=C sort | md5sum | cut -c1-8)
 [ "$a" = "$b" ] && echo "ok    --files $(rg --files </dev/null | wc -l) files" || { echo "FAIL  --files rg=$a gpp=$b"; fail=1; }

@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 const SETTLE: Duration = Duration::from_millis(100);
 const MAX_BATCH: Duration = Duration::from_secs(1);
 const RESCAN_ROOTS: Duration = Duration::from_secs(5);
+const POLL_EVERY: Duration = Duration::from_secs(30);
 
 pub(crate) struct Filter {
     cfg: Config,
@@ -197,7 +198,23 @@ fn is_created(kind: &EventKind) -> bool {
     matches!(kind, EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_)) | EventKind::Any | EventKind::Other)
 }
 
-fn add_content(sd: &Path, watcher: &mut notify::RecommendedWatcher, roots: &mut Vec<Root>) {
+fn watch_limit(e: &notify::Error) -> bool {
+    match &e.kind {
+        notify::ErrorKind::MaxFilesWatch => true,
+        notify::ErrorKind::Io(io) => io.raw_os_error() == Some(28),
+        _ => false,
+    }
+}
+
+fn limit_note(root: &Path) {
+    eprintln!(
+        "gpp: ran out of inotify watches on {}, rescanning it every {}s instead.\n     raise the limit to get live updates: sudo sysctl fs.inotify.max_user_watches=1048576\n     (add fs.inotify.max_user_watches=1048576 to /etc/sysctl.d/90-gpp.conf to keep it)",
+        root.display(),
+        POLL_EVERY.as_secs()
+    );
+}
+
+fn add_content(sd: &Path, watcher: &mut notify::RecommendedWatcher, roots: &mut Vec<Root>, polled: &mut Vec<PathBuf>) {
     let Ok(store) = Store::open(sd) else { return };
     if roots.iter().any(|r| r.store.cfg.root == store.cfg.root) {
         return;
@@ -207,8 +224,13 @@ fn add_content(sd: &Path, watcher: &mut notify::RecommendedWatcher, roots: &mut 
         return;
     };
     if let Err(e) = watcher.watch(&store.cfg.root, RecursiveMode::Recursive) {
-        eprintln!("skip {}: {e}", store.cfg.root.display());
-        return;
+        if watch_limit(&e) {
+            limit_note(&store.cfg.root);
+            polled.push(store.cfg.root.clone());
+        } else {
+            eprintln!("skip {}: {e}", store.cfg.root.display());
+            return;
+        }
     }
     let filter = Filter::new(store.cfg.clone());
     let mut r = Root { store, live: HashMap::new(), filter, _lock: lock };
@@ -218,7 +240,7 @@ fn add_content(sd: &Path, watcher: &mut notify::RecommendedWatcher, roots: &mut 
     roots.push(r);
 }
 
-fn add_names(root: &Path, watcher: &mut notify::RecommendedWatcher, loggers: &mut Vec<names::Logger>) {
+fn add_names(root: &Path, watcher: &mut notify::RecommendedWatcher, loggers: &mut Vec<names::Logger>, polled: &mut Vec<PathBuf>) {
     if loggers.iter().any(|l| l.root == root) {
         return;
     }
@@ -226,8 +248,13 @@ fn add_names(root: &Path, watcher: &mut notify::RecommendedWatcher, loggers: &mu
     match names::Logger::start(root) {
         Ok(Some(l)) => {
             if let Err(e) = watcher.watch(root, RecursiveMode::Recursive) {
-                eprintln!("skip names {}: {e}", root.display());
-                return;
+                if watch_limit(&e) {
+                    limit_note(root);
+                    polled.push(root.to_path_buf());
+                } else {
+                    eprintln!("skip names {}: {e}", root.display());
+                    return;
+                }
             }
             eprintln!("[{}] names live ({:.0} ms)", root.display(), t.elapsed().as_secs_f64() * 1000.0);
             loggers.push(l);
@@ -256,7 +283,7 @@ pub fn run(dirs: Vec<PathBuf>) -> Result<i32> {
         }
     } else {
         for d in dirs {
-            let root = d.canonicalize()?;
+            let root = crate::store::canon(&d)?;
             let sd = store::store_dir(&root);
             if !sd.join("MANIFEST").is_file() {
                 eprintln!("indexing {}", root.display());
@@ -266,6 +293,17 @@ pub fn run(dirs: Vec<PathBuf>) -> Result<i32> {
         }
     }
 
+    let _global = if pinned {
+        None
+    } else {
+        let Some(f) = store::global_lock() else { bail!("can't open the daemon lock") };
+        if f.try_lock().is_err() {
+            eprintln!("gpp daemon is already running");
+            return Ok(0);
+        }
+        Some(f)
+    };
+
     let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
     let mut watcher = notify::recommended_watcher(move |res| {
         let _ = tx.send(res);
@@ -273,12 +311,14 @@ pub fn run(dirs: Vec<PathBuf>) -> Result<i32> {
 
     let mut roots: Vec<Root> = Vec::new();
     let mut loggers: Vec<names::Logger> = Vec::new();
+    let mut polled: Vec<PathBuf> = Vec::new();
+    let mut last_poll = Instant::now();
     for sd in &store_dirs {
-        add_content(sd, &mut watcher, &mut roots);
+        add_content(sd, &mut watcher, &mut roots, &mut polled);
     }
     if !pinned {
         for r in names::all_roots() {
-            add_names(&r, &mut watcher, &mut loggers);
+            add_names(&r, &mut watcher, &mut loggers, &mut polled);
         }
     }
     if roots.is_empty() && loggers.is_empty() {
@@ -291,10 +331,23 @@ pub fn run(dirs: Vec<PathBuf>) -> Result<i32> {
         if !pinned && last_scan.elapsed() > RESCAN_ROOTS {
             last_scan = Instant::now();
             for sd in store::all() {
-                add_content(&sd, &mut watcher, &mut roots);
+                add_content(&sd, &mut watcher, &mut roots, &mut polled);
             }
             for r in names::all_roots() {
-                add_names(&r, &mut watcher, &mut loggers);
+                add_names(&r, &mut watcher, &mut loggers, &mut polled);
+            }
+        }
+        if !polled.is_empty() && last_poll.elapsed() > POLL_EVERY {
+            last_poll = Instant::now();
+            for r in roots.iter_mut().filter(|r| polled.contains(&r.store.cfg.root)) {
+                if let Err(e) = r.reconcile() {
+                    eprintln!("gpp: {e:#}");
+                }
+            }
+            for l in loggers.iter_mut().filter(|l| polled.contains(&l.root)) {
+                if let Err(e) = l.rebuild() {
+                    eprintln!("gpp: names {}: {e:#}", l.root.display());
+                }
             }
         }
         let first = match rx.recv_timeout(RESCAN_ROOTS) {

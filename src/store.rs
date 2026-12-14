@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
-pub const DEFAULT_MEM_MB: usize = 768;
+pub const DEFAULT_MEM_MB: usize = 384;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
@@ -52,6 +52,24 @@ impl Config {
         }
         Ok(c)
     }
+}
+
+pub fn plain(p: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = p.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            let b = rest.as_bytes();
+            if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' && rest.len() < 260 {
+                return PathBuf::from(rest.to_string());
+            }
+        }
+    }
+    p
+}
+
+pub fn canon(p: &Path) -> std::io::Result<PathBuf> {
+    p.canonicalize().map(plain)
 }
 
 pub fn cache_dir() -> PathBuf {
@@ -111,6 +129,41 @@ pub fn mark_building(root: &Path) -> Result<()> {
 
 pub fn clear_building(root: &Path) {
     let _ = std::fs::remove_file(store_dir(root).join(BUILDING));
+}
+
+pub fn global_lock() -> Option<File> {
+    std::fs::create_dir_all(cache_dir()).ok()?;
+    File::options().read(true).write(true).create(true).truncate(false).open(cache_dir().join("daemon.lock")).ok()
+}
+
+pub fn ensure_daemon() -> bool {
+    if std::env::var_os("GPP_NO_DAEMON").is_some() {
+        return false;
+    }
+    let Some(f) = global_lock() else { return false };
+    if f.try_lock().is_err() {
+        return false;
+    }
+    drop(f);
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let log = File::options().create(true).append(true).open(cache_dir().join("daemon.log"));
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("daemon").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
+    match log {
+        Ok(l) => cmd.stderr(l),
+        Err(_) => cmd.stderr(std::process::Stdio::null()),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x00000008 | 0x00000200);
+    }
+    cmd.spawn().is_ok()
 }
 
 pub fn roots() -> Vec<(PathBuf, PathBuf)> {
@@ -639,7 +692,7 @@ mod tests {
         std::fs::write(root.join("gone/a.txt"), "gone_a").unwrap();
         std::fs::write(root.join("gone/b.txt"), "gone_b").unwrap();
         std::env::set_var("GPP_INDEX_DIR", base.join("idx"));
-        let root = root.canonicalize().unwrap();
+        let root = crate::store::canon(&root).unwrap();
         let (mut st, _) = Store::build(Config::new(root.clone()), 64 << 20).unwrap();
 
         std::thread::sleep(std::time::Duration::from_millis(20));

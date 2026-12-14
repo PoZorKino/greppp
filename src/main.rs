@@ -12,6 +12,7 @@ mod usn;
 
 use clap::Parser;
 use std::ffi::OsString;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use store::{Config, Store};
 
@@ -23,9 +24,23 @@ use store::{Config, Store};
     after_help = "commands:\n  gpp index <dir>      build or refresh the index for a folder\n  gpp daemon [dir...]  keep indexes live while files change\n  gpp list             show indexed folders\n  gpp forget [dir]     delete the index covering a folder (--all for every one)\n  gpp replace <pattern> <replacement> [path...]  rewrite matches in place\n  gpp find <words...>  find files by name (Everything-style)\n  gpp du [dir]         folder sizes without walking the disk\n  gpp fsmonitor --install  make git status use the daemon"
 )]
 pub struct SearchArgs {
-    #[arg(required_unless_present = "files")]
+    #[arg(required_unless_present_any = ["files", "regexp", "pattern_file"])]
     pub pattern: Option<String>,
     pub paths: Vec<PathBuf>,
+    #[arg(short = 'e', long = "regexp", value_name = "PATTERN", allow_hyphen_values = true, help = "a pattern, can be given several times")]
+    pub regexp: Vec<String>,
+    #[arg(short = 'f', long = "file", value_name = "FILE", help = "read patterns from FILE, one per line")]
+    pub pattern_file: Vec<PathBuf>,
+    #[arg(short = 'a', long, help = "search binary files as if they were text")]
+    pub text: bool,
+    #[arg(short = 'E', long, value_name = "ENCODING", help = "e.g. utf-16le, latin1, shift_jis, auto")]
+    pub encoding: Option<String>,
+    #[arg(long, value_name = "COMMAND", help = "run COMMAND <file> and search its output, e.g. --pre pdftotext-wrapper")]
+    pub pre: Option<String>,
+    #[arg(long, value_name = "path|modified|none", help = "sort output (searches one file at a time)")]
+    pub sort: Option<String>,
+    #[arg(long, help = "ignore the config file")]
+    pub no_config: bool,
     #[arg(short = 'i', long)]
     pub ignore_case: bool,
     #[arg(short = 'S', long, help = "case insensitive unless the pattern has an uppercase letter")]
@@ -108,7 +123,7 @@ struct DaemonArgs {
 }
 
 fn index_cmd(a: IndexArgs) -> anyhow::Result<i32> {
-    let mut root = a.dir.canonicalize()?;
+    let mut root = crate::store::canon(&a.dir)?;
     if let Some(anc) = store::ancestor(&root) {
         eprintln!(
             "{} is inside the index for {}, refreshing that one\n(`gpp forget {}` first if you want {} indexed on its own)",
@@ -212,7 +227,7 @@ fn forget_cmd(a: ForgetArgs) -> anyhow::Result<i32> {
     let targets: Vec<PathBuf> = if a.all {
         store::roots().into_iter().map(|(r, _)| r).collect()
     } else {
-        let dir = a.dir.canonicalize()?;
+        let dir = crate::store::canon(&a.dir)?;
         match store::find(&dir) {
             Some(r) => vec![r],
             None => {
@@ -234,6 +249,25 @@ fn forget_cmd(a: ForgetArgs) -> anyhow::Result<i32> {
     Ok(code)
 }
 
+fn with_config(args: Vec<OsString>) -> Vec<OsString> {
+    if args.iter().any(|a| a == "--no-config") {
+        return args;
+    }
+    let path = std::env::var_os("GPP_CONFIG_PATH").map(PathBuf::from).or_else(|| {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+        Some(base.join("gpp").join("config"))
+    });
+    let Some(text) = path.and_then(|p| std::fs::read_to_string(p).ok()) else { return args };
+    let extra = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(OsString::from);
+    let mut out = vec![args[0].clone()];
+    out.extend(extra);
+    out.extend(args.into_iter().skip(1));
+    out
+}
+
 fn sub<T: Parser>(name: &str, args: &[OsString]) -> T {
     T::parse_from(std::iter::once(OsString::from(name)).chain(args[2..].iter().cloned()))
 }
@@ -241,6 +275,11 @@ fn sub<T: Parser>(name: &str, args: &[OsString]) -> T {
 fn main() {
     let args: Vec<OsString> = std::env::args_os().collect();
     let first = args.get(1).and_then(|a| a.to_str()).unwrap_or("");
+    if !matches!(first, "daemon" | "fsmonitor" | "forget" | "list" | "--help" | "-h" | "--version" | "-V" | "") {
+        if store::ensure_daemon() && std::io::stderr().is_terminal() {
+            eprintln!("gpp: started the background daemon so indexes stay live (GPP_NO_DAEMON=1 to stop that)");
+        }
+    }
     let result = match first {
         "index" => index_cmd(sub("gpp index", &args)),
         "daemon" => daemon::run(sub::<DaemonArgs>("gpp daemon", &args).dirs),
@@ -250,7 +289,7 @@ fn main() {
         "find" => tools::find(sub("gpp find", &args)),
         "du" => tools::du(sub("gpp du", &args)),
         "fsmonitor" => tools::fsmonitor(sub("gpp fsmonitor", &args)),
-        _ => search::run(SearchArgs::parse_from(args)),
+        _ => search::run(SearchArgs::parse_from(with_config(args))),
     };
     match result {
         Ok(code) => std::process::exit(code),

@@ -183,7 +183,7 @@ fn go<M: Matcher + Sync>(a: &ReplaceArgs, query: &Query, m: M) -> Result<i32> {
     let paths = if a.paths.is_empty() { vec![PathBuf::from(".")] } else { a.paths.clone() };
     let mut files = Vec::new();
     for p in &paths {
-        let target = p.canonicalize().with_context(|| format!("can't open {}", p.display()))?;
+        let target = crate::store::canon(&p).with_context(|| format!("can't open {}", p.display()))?;
         if target.is_file() {
             files.push(target);
             continue;
@@ -191,7 +191,7 @@ fn go<M: Matcher + Sync>(a: &ReplaceArgs, query: &Query, m: M) -> Result<i32> {
         match store::find(&target) {
             Some(root) => {
                 let st = Store::open_root(&root)?;
-                files.extend(indexed_candidates(&st, query, &target).into_iter().filter(|p| filter.allows(p)));
+                files.extend(indexed_candidates(&st, query, &target, false).into_iter().filter(|p| filter.allows(p)));
             }
             None => {
                 eprintln!("gpp: {}", background_index(&target));
@@ -227,7 +227,7 @@ fn go<M: Matcher + Sync>(a: &ReplaceArgs, query: &Query, m: M) -> Result<i32> {
         _ => std::io::stdout().is_terminal(),
     };
     let (red, green, dim, reset) = if color { ("\x1b[31m", "\x1b[32m", "\x1b[2m", "\x1b[0m") } else { ("", "", "", "") };
-    let cwd = std::env::current_dir().ok().and_then(|c| c.canonicalize().ok());
+    let cwd = std::env::current_dir().ok().and_then(|c| crate::store::canon(&c).ok());
     let shown = |p: &Path| -> String {
         cwd.as_ref().and_then(|c| p.strip_prefix(c).ok()).unwrap_or(p).display().to_string()
     };

@@ -9,12 +9,18 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Ioctl::{
-    FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_UNPRIVILEGED_USN_JOURNAL, FSCTL_READ_USN_JOURNAL, READ_USN_JOURNAL_DATA_V0,
-    USN_JOURNAL_DATA_V0,
+    CREATE_USN_JOURNAL_DATA, FSCTL_CREATE_USN_JOURNAL, FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_UNPRIVILEGED_USN_JOURNAL,
+    FSCTL_READ_USN_JOURNAL, READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
 const STATE: &str = "usn";
+
+fn why(msg: &str) {
+    if std::env::var_os("GPP_DEBUG").is_some() {
+        eprintln!("gpp usn: {msg}");
+    }
+}
 const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
 struct Handle(HANDLE);
@@ -50,7 +56,10 @@ fn volume_of(root: &Path) -> Option<Vec<u16>> {
 }
 
 fn open_volume(root: &Path) -> Option<(Handle, bool)> {
-    let name = volume_of(root)?;
+    let Some(name) = volume_of(root) else {
+        why(&format!("no drive letter for {}", root.display()));
+        return None;
+    };
     for (access, privileged) in [(GENERIC_READ, true), (0, false)] {
         let h = unsafe {
             CreateFileW(name.as_ptr(), access, SHARE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut())
@@ -58,11 +67,43 @@ fn open_volume(root: &Path) -> Option<(Handle, bool)> {
         if h != INVALID_HANDLE_VALUE && !h.is_null() {
             return Some((Handle(h), privileged));
         }
+        why(&format!("open volume (admin={privileged}): {}", std::io::Error::last_os_error()));
     }
     None
 }
 
 fn query(vol: &Handle) -> Option<USN_JOURNAL_DATA_V0> {
+    if let Some(d) = query_once(vol) {
+        return Some(d);
+    }
+    let err = std::io::Error::last_os_error();
+    why(&format!("query journal: {err}"));
+    if err.raw_os_error() != Some(1179) {
+        return None;
+    }
+    let create = CREATE_USN_JOURNAL_DATA { MaximumSize: 32 << 20, AllocationDelta: 8 << 20 };
+    let mut got = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            vol.0,
+            FSCTL_CREATE_USN_JOURNAL,
+            &create as *const _ as *const _,
+            std::mem::size_of::<CREATE_USN_JOURNAL_DATA>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut got,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        why(&format!("create journal: {}", std::io::Error::last_os_error()));
+        return None;
+    }
+    why("created a change journal on this volume");
+    query_once(vol)
+}
+
+fn query_once(vol: &Handle) -> Option<USN_JOURNAL_DATA_V0> {
     let mut data: USN_JOURNAL_DATA_V0 = unsafe { std::mem::zeroed() };
     let mut got = 0u32;
     let ok = unsafe {
@@ -119,7 +160,7 @@ fn path_of(vol: &Handle, frn: u64) -> Option<PathBuf> {
             return None;
         }
         if n < buf.len() {
-            return Some(PathBuf::from(OsString::from_wide(&buf[..n])));
+            return Some(crate::store::plain(PathBuf::from(OsString::from_wide(&buf[..n]))));
         }
         buf.resize(n + 1, 0);
     }
@@ -143,10 +184,14 @@ pub enum Since {
 }
 
 pub fn changes_since(store_dir: &Path, root: &Path) -> Since {
-    let Some(saved) = load(store_dir) else { return Since::Unknown };
+    let Some(saved) = load(store_dir) else {
+        why("no saved journal position yet");
+        return Since::Unknown;
+    };
     let Some((vol, privileged)) = open_volume(root) else { return Since::Unknown };
     let Some(j) = query(&vol) else { return Since::Unknown };
     if j.UsnJournalID != saved.journal || saved.usn < j.FirstUsn || saved.usn > j.NextUsn {
+        why("journal was reset or wrapped since the last run");
         return Since::Unknown;
     }
     let end = j.NextUsn;
@@ -178,6 +223,7 @@ pub fn changes_since(store_dir: &Path, root: &Path) -> Since {
             )
         };
         if ok == 0 {
+            why(&format!("read journal: {}", std::io::Error::last_os_error()));
             return Since::Unknown;
         }
         let got = got as usize;

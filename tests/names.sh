@@ -1,4 +1,5 @@
 #!/bin/sh
+export GPP_NO_DAEMON=1
 G=${GPP:-$(realpath "$(dirname "$0")/../target/release/gpp")}
 SRC=${1:-$HOME/bench/linux}
 W=$(mktemp -d)

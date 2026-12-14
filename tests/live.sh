@@ -1,4 +1,5 @@
 #!/bin/sh
+export GPP_NO_DAEMON=1
 GPP=${GPP:-$(pwd)/target/release/gpp}
 SRC=$1
 W=/tmp/gpp-live

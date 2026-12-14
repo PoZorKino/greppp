@@ -4,6 +4,8 @@ $d = Join-Path $env:RUNNER_TEMP "usn-tree"
 New-Item -ItemType Directory -Force "$d\sub" | Out-Null
 1..2000 | ForEach-Object { Set-Content "$d\f$_.txt" "file_$_ marker" }
 Set-Content "$d\sub\inner.txt" "inner_word"
+$env:GPP_NO_DAEMON = "1"
+$env:GPP_DEBUG = "1"
 $env:GPP_INDEX_DIR = Join-Path $env:RUNNER_TEMP "gpp-idx"
 $fail = 0
 function Run($a) { $o = & $g @a 2>&1 | Out-String; Write-Host "> gpp $($a -join ' ')"; Write-Host $o; return $o }
@@ -37,5 +39,5 @@ $o = Run @("index", $d)
 Check "journal used again after that" ($o -match "via usn journal")
 
 $o = Run @("find", "--in", $d, "-c", "f1")
-Check "gpp find works on windows" ($o -match "^\d+")
+Check "gpp find works on windows" ($o -match '(?m)^1111')
 exit $fail

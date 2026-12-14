@@ -14,10 +14,10 @@ gpp -i -w nullptr
 - `gpp index [dir]` builds or refreshes the index, current folder by default (`--full` to rebuild, `--mem-mb 768` RAM budget, `--hidden`, `--no-ignore`, `--max-filesize-mb 16`)
 - `gpp replace <pattern> <replacement> [path...]` rewrites matches in place and only opens the files the index says can match. same flags as search (`-i -S -F -w -P -U -g -t -T`), `$1` / `${name}` in the replacement, `--dry-run` shows `- old` / `+ new` without writing. the index is updated right after, so the next search sees the new text
 - a pattern that isn't valid regex (like `-> {`) is searched as plain text
-- `gpp daemon [dir...]` watches every indexed folder (or the ones given) and keeps the index live, edits show up in ~150 ms
+- `gpp daemon [dir...]` watches every indexed folder (or the ones given) and keeps the index live, edits show up in ~150 ms. the first `gpp` command starts it in the background by itself (`GPP_NO_DAEMON=1` turns that off)
 - `gpp list` shows indexed folders, their size and whether a daemon has them
 - `gpp forget [dir]` deletes the index covering a folder, `--all` for every one. indexing a folder removes indexes nested inside it, and indexing a folder that's already inside an index refreshes the outer one
-- search flags work like rg: `-i` `-S` `-F` `-w` `-P` (pcre2) `-U` (multiline) `-v` `-l` `-c` `-o` `-m NUM` `-A/-B/-C NUM` `-g GLOB` `-t/-T TYPE` `-n/-N` `--heading/--no-heading` `-q` `-r TEXT` `--files` `--json` `--color`, several paths at once, and `cmd | gpp pattern` reads stdin. plus `--fresh` and `--stats`. `tests/parity.sh` checks them against rg line for line
+- search flags work like rg: `-i` `-S` `-F` `-w` `-P` (pcre2) `-U` (multiline) `-v` `-l` `-c` `-o` `-m NUM` `-A/-B/-C NUM` `-g GLOB` `-t/-T TYPE` `-n/-N` `--heading/--no-heading` `-q` `-r TEXT` `-e` `-f FILE` `-a` `-E ENCODING` `--pre CMD` `--sort path|modified` `--files` `--json` `--color`, several paths, a config file (`~/.config/gpp/config` or `$GPP_CONFIG_PATH`, one flag per line, `--no-config` skips it) at once, and `cmd | gpp pattern` reads stdin. plus `--fresh` and `--stats`. `tests/parity.sh` checks them against rg line for line
 
 without a daemon, `--fresh` does a quick stat scan first (~0.2 s on 40k files) so results are never stale.
 
@@ -146,17 +146,12 @@ daemon, 14k file tree: single edit visible in 140 ms, 5000 new files in 450 ms, 
 
 ## known limitations
 
-- without `gpp daemon` running, the content index can be stale. searches warn when it's over a minute old, `--fresh` rescans first (~0.2 s per 40k files)
-- patterns with no 3-character literal (`a.*b`, `\w+`, `-v`) can't use the index and read every file, so they run at rg speed
-- files with a NUL byte in the first 8 KB are treated as binary and skipped, like rg's default. there's no `-a` / `--binary` yet
-- not supported yet: `-e` / `-f` (several patterns), `--sort`, `--pre`, encodings other than UTF-8 / ASCII, a config file. with `--heading`, file order changes between runs, like rg
-- indexing uses ~600 MB of RAM at most by default, `--mem-mb` lowers it
-- the index lives in `~/.cache/gpp` and takes about 10% of the text size
-- the daemon uses inotify on linux: one watch per folder, default limit `fs.inotify.max_user_watches` (often 524288)
-- `gpp fsmonitor` cuts git's per-file checks, but git still walks its own untracked cache, so on linux expect ~3x on huge repos, not 10x. `-uno` gets more
-- `gpp replace` turns `\n` in the replacement into a newline, `rg -r` keeps it literal
+- patterns with no 3-character literal (`a.*b`, `\w+`, `-v`) give the index nothing to look up, so they read every file and run at rg speed. every trigram index (zoekt, codesearch, qgrep) has this
+- `gpp fsmonitor`: on huge repos git still walks its own untracked cache, so expect ~3-4x on `git status`, not 10x. if your git has its own fsmonitor daemon (2.4x+), `--install` uses that, it's a bit faster than any hook
+- if the folder has more subfolders than `fs.inotify.max_user_watches`, the daemon falls back to rescanning it every 30 s and prints the `sysctl` line to raise the limit
 - the binary is called `gpp`, which clashes with the unrelated `gpp` preprocessor package on some distros
-- windows: USN journal support is new, covered by CI on github's windows runners, few real-world reports yet. macOS builds and passes tests but has had little real use
+- the index lives in `~/.cache/gpp` and takes about 10% of the text size, indexing peaks around 400 MB of RAM (`--mem-mb` changes it)
+- windows: the USN journal path runs in CI on github's windows runners, still few real-world reports. macOS builds and passes tests but has had little real use
 - sparse n-grams (better plans for regexes like `\w+Foo`) aren't done
 
 ## license

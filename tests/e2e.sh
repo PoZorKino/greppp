@@ -1,4 +1,5 @@
 #!/bin/sh
+export GPP_NO_DAEMON=1
 GPP=${GPP:-$(pwd)/target/release/gpp}
 W=$(mktemp -d)
 export GPP_INDEX_DIR=$W/idx
@@ -13,6 +14,7 @@ check() {
 settle() { sleep 0.6; }
 
 echo "hello world" > $T/a.txt
+printf '\377\376u\000t\000f\000_\0001\0006\000_\000w\000o\000r\000d\000\n\000' > $T/wide.txt
 echo "fn alpha_beta() {}" > $T/src/b.rs
 echo "ignored/" > $T/.gitignore
 echo "secret_token" > $T/ignored/c.txt
@@ -23,6 +25,14 @@ check 1 hello
 check 1 alpha_beta
 check 0 secret_token
 check 0 binary_marker
+check 1 utf_16_word
+check 1 -a binary_marker
+printf -- '-i\n' > $W/config
+check 0 HELLO
+export GPP_CONFIG_PATH=$W/config
+check 1 HELLO
+check 0 --no-config HELLO
+unset GPP_CONFIG_PATH
 
 echo "fresh_word" >> $T/a.txt
 check 0 fresh_word

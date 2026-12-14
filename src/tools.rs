@@ -144,7 +144,7 @@ fn fold_into(src: &[u8], dst: &mut Vec<u8>) {
 
 pub fn find(a: FindArgs) -> Result<i32> {
     let t0 = Instant::now();
-    let target = a.dir.clone().unwrap_or_else(|| PathBuf::from(".")).canonicalize()?;
+    let target = crate::store::canon(&a.dir.clone().unwrap_or_else(|| PathBuf::from(".")))?;
     let n = names::ensure(&target, a.fresh, false)?;
     let prefix = if a.everywhere { Vec::new() } else { prefix_of(&n.root, &target) };
     let t_open = t0.elapsed();
@@ -269,7 +269,7 @@ pub fn find(a: FindArgs) -> Result<i32> {
             "never" => false,
             _ => std::io::stdout().is_terminal(),
         };
-        let cwd = std::env::current_dir().ok().and_then(|c| c.canonicalize().ok());
+        let cwd = std::env::current_dir().ok().and_then(|c| crate::store::canon(&c).ok());
         let mut out = std::io::BufWriter::new(std::io::stdout().lock());
         for (k, sz, mt, p) in &hits {
             let full = n.root.join(String::from_utf8_lossy(p).as_ref());
@@ -330,7 +330,7 @@ pub struct DuArgs {
 
 pub fn du(a: DuArgs) -> Result<i32> {
     let t0 = Instant::now();
-    let target = a.dir.clone().unwrap_or_else(|| PathBuf::from(".")).canonicalize()?;
+    let target = crate::store::canon(&a.dir.clone().unwrap_or_else(|| PathBuf::from(".")))?;
     if !target.is_dir() {
         bail!("{} is not a directory", target.display());
     }
@@ -427,6 +427,8 @@ pub struct FsmArgs {
     pub install: bool,
     #[arg(long)]
     pub uninstall: bool,
+    #[arg(long, help = "with --install: use gpp's daemon even if git has its own")]
+    pub hook: bool,
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
@@ -440,12 +442,33 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
 const COOKIE: &str = "gpp-fsmonitor-cookie";
 
 pub fn fsmonitor(a: FsmArgs) -> Result<i32> {
-    let cwd = std::env::current_dir()?.canonicalize()?;
+    let cwd = crate::store::canon(&std::env::current_dir()?)?;
     if a.install || a.uninstall {
-        let top = PathBuf::from(git(&cwd, &["rev-parse", "--show-toplevel"])?).canonicalize()?;
+        let top = crate::store::canon(&PathBuf::from(git(&cwd, &["rev-parse", "--show-toplevel"])?))?;
         if a.uninstall {
+            let _ = git(&top, &["fsmonitor--daemon", "stop"]);
             let _ = git(&top, &["config", "--unset", "core.fsmonitor"]);
             eprintln!("removed gpp fsmonitor from {}", top.display());
+            return Ok(0);
+        }
+        let builtin = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&top)
+            .args(["fsmonitor--daemon", "status"])
+            .output()
+            .map(|o| {
+                let t = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
+                !t.contains("not supported") && !t.contains("is not a git command")
+            })
+            .unwrap_or(false);
+        if builtin && !a.hook {
+            git(&top, &["config", "core.fsmonitor", "true"])?;
+            git(&top, &["config", "core.untrackedCache", "true"])?;
+            let _ = git(&top, &["fsmonitor--daemon", "start"]);
+            eprintln!(
+                "your git has its own fsmonitor daemon, which is a bit faster than a hook, so {} uses that now\n(`gpp fsmonitor --install --hook` to use gpp's daemon instead)",
+                top.display()
+            );
             return Ok(0);
         }
         if names::find_root(&top).is_none() {

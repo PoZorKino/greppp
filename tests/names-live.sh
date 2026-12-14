@@ -1,4 +1,5 @@
 #!/bin/sh
+export GPP_NO_DAEMON=1
 G=${GPP:-$(realpath "$(dirname "$0")/../target/release/gpp")}
 W=$(mktemp -d)
 export GPP_INDEX_DIR=$W/idx
