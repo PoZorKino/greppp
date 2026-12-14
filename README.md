@@ -42,6 +42,24 @@ linux kernel, 97k files, 1.6 GB of text, nvme, 16 cores:
 
 same lines as rg on every query. index: 2.3 s cold, 1.3 s warm, 152 MB, ~600 MB peak RAM (`--mem-mb` caps it). cold means `echo 3 > /proc/sys/vm/drop_caches` before each run, see `tests/cold.sh`.
 
+### vs zoekt
+
+same kernel, zoekt `zoekt-index -parallelism 16 -disable_ctags`, searched with the `zoekt` cli:
+
+| | rg | zoekt | gpp |
+|---|---|---|---|
+| index time | - | 175 s | 1.3 s |
+| index size | - | 3.3 GB | 152 MB |
+| peak RAM while indexing | - | 1055 MB | ~600 MB |
+| `kmem_cache_alloc_node` | 88 ms | 43 ms | 5 ms |
+| `-w EXPORT_SYMBOL_GPL` | 92 ms | 84 ms | 11 ms |
+| `spin_lock_irqsave\(&.*->lock` | 91 ms | 91 ms | 10 ms |
+| `-i drm_atomic_helper_commit` | 147 ms | 53 ms | 6 ms |
+| `copy_from_user\|copy_to_user` | 102 ms | 72 ms | 18 ms |
+| string that isn't there | 107 ms | 67 ms | 5 ms |
+
+zoekt is built to run as a server that keeps its shards loaded, and it also ranks results and does symbol search, so the cli numbers undersell its search side. index time and size are what they are.
+
 daemon, 14k file tree: single edit visible in 140 ms, 5000 new files in 450 ms, `rm -rf` of them in 75 ms.
 
 ## not yet
