@@ -48,8 +48,14 @@ a=$(rg --files -t c mm </dev/null | LC_ALL=C sort | md5sum | cut -c1-8); b=$($G 
 [ "$a" = "$b" ] && echo "ok    --files -t c mm" || { echo "FAIL  --files -t c mm"; fail=1; }
 o=$($G -q kmem_cache_alloc_node </dev/null); e1=$?; $G -q thisStringDoesNotExistAnywhere123 </dev/null; e2=$?
 [ -z "$o" ] && [ $e1 = 0 ] && [ $e2 = 1 ] && echo "ok    -q exit codes 0/1, no output" || { echo "FAIL  -q ($e1/$e2 '$o')"; fail=1; }
-a=$(cat mm/slub.c | rg -n kmem_cache_alloc_node | md5sum | cut -c1-8); b=$(cat mm/slub.c | $G kmem_cache_alloc_node | md5sum | cut -c1-8)
-[ "$a" = "$b" ] && echo "ok    stdin pipe" || { echo "FAIL  stdin pipe"; fail=1; }
+for f in "" "-n" "-c" "-o"; do
+  a=$(cat mm/slub.c | rg $f kmem_cache_alloc_node | md5sum | cut -c1-8); b=$(cat mm/slub.c | $G $f kmem_cache_alloc_node | md5sum | cut -c1-8)
+  [ "$a" = "$b" ] && echo "ok    stdin pipe $f" || { echo "FAIL  stdin pipe $f"; fail=1; }
+done
+for f in "" "-n" "-c" "-H"; do
+  a=$(rg $f kmem_cache_alloc_node mm/slub.c </dev/null | md5sum | cut -c1-8); b=$($G $f kmem_cache_alloc_node mm/slub.c </dev/null | md5sum | cut -c1-8)
+  [ "$a" = "$b" ] && echo "ok    single file $f" || { echo "FAIL  single file $f"; fail=1; }
+done
 a=$(rg --json kmem_cache_alloc_node mm/slub.c | rg -c '"type":"match"'); b=$($G --json kmem_cache_alloc_node mm/slub.c | rg -c '"type":"match"')
 [ "$a" = "$b" ] && echo "ok    --json $a matches" || { echo "FAIL  --json rg=$a gpp=$b"; fail=1; }
 [ $fail = 0 ] && echo ALL SAME AS RG

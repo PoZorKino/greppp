@@ -47,7 +47,7 @@ fn opts(a: &SearchArgs) -> Result<Opts> {
         replace: a.replace.as_ref().map(|r| r.as_bytes().to_vec()),
         color: color && !a.json && !a.quiet,
         heading: if a.no_heading { false } else { a.heading || tty },
-        line_number: !a.no_line_number,
+        line_number: a.line_number || (tty && !a.no_line_number),
         files_only: a.files_with_matches,
         count: a.count,
         json: a.json,
@@ -96,6 +96,7 @@ impl Filter {
 
 struct Out {
     o: Opts,
+    names: bool,
     sort: Option<String>,
     cwd: Option<PathBuf>,
     hits: AtomicUsize,
@@ -142,9 +143,10 @@ impl Out {
         };
         let Some(data) = data else { return };
         let name = shown.as_ref().map(|p| p.as_os_str().as_encoded_bytes().to_vec());
-        let name = match (&name, src) {
-            (None, _) if self.o.files_only => Some(b"<stdin>".to_vec()),
-            _ => name,
+        let name = match name {
+            None if self.o.files_only => Some(b"<stdin>".to_vec()),
+            n if self.o.files_only || self.o.json || self.names => n,
+            _ => None,
         };
         let (buf, hit) = grep::search(&self.o, re, &data, name.as_deref());
         if hit {
@@ -209,9 +211,10 @@ pub fn run(mut args: SearchArgs) -> Result<i32> {
         } else {
             std::fs::read_to_string(f).with_context(|| format!("can't read {}", f.display()))?
         };
-        parts.extend(text.lines().filter(|l| !l.is_empty()).map(String::from));
+        parts.extend(text.lines().map(String::from));
     }
-    if parts.is_empty() {
+    let explicit = !args.regexp.is_empty() || !args.pattern_file.is_empty();
+    if !explicit {
         parts.push(args.pattern.clone().unwrap_or_default());
     } else if let Some(p) = args.pattern.take() {
         args.paths.insert(0, PathBuf::from(p));
@@ -250,7 +253,9 @@ fn join(parts: &[String], fixed: bool) -> String {
 
 fn go(args: &SearchArgs, query: Query, m: Regex) -> Result<i32> {
     let t0 = Instant::now();
+    let single = args.paths.is_empty() && stdin_readable() || args.paths.len() == 1 && args.paths[0].is_file();
     let out = Out {
+        names: if args.no_filename { false } else { args.with_filename || !single },
         o: opts(args)?,
         sort: args.sort.clone().filter(|s| s != "none"),
         cwd: std::env::current_dir().ok().and_then(|c| crate::store::canon(&c).ok()),
@@ -342,7 +347,7 @@ fn search_target(
     target: &Path,
     t0: Instant,
 ) -> Result<()> {
-    if target.is_file() && store::find(target).is_none() {
+    if target.is_file() {
         out.search(m, Src::File(target));
         return Ok(());
     }

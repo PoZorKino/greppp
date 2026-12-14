@@ -107,6 +107,14 @@ struct Hit {
     end: usize,
 }
 
+fn next_char(h: &[u8], i: usize) -> usize {
+    let mut j = i + 1;
+    while j < h.len() && h[j] & 0xC0 == 0x80 {
+        j += 1;
+    }
+    j
+}
+
 fn line_end(d: &[u8], at: usize) -> usize {
     memchr::memchr(b'\n', &d[at..]).map(|i| at + i).unwrap_or(d.len())
 }
@@ -122,6 +130,7 @@ fn matched_lines(o: &Opts, re: &Regex, d: &[u8]) -> Vec<Hit> {
         return out;
     }
     if o.multiline {
+        let limit = if o.invert { u64::MAX } else { limit };
         let mut pos = 0;
         while pos <= d.len() {
             let Some((s, e)) = re.find_at(d, pos) else { break };
@@ -136,8 +145,9 @@ fn matched_lines(o: &Opts, re: &Regex, d: &[u8]) -> Vec<Hit> {
                 out.pop();
                 break;
             }
-            pos = if e > s { e } else { e + 1 };
+            pos = if e > s { e } else { next_char(d, e) };
         }
+        let limit = o.max_count.unwrap_or(u64::MAX);
         if o.invert {
             let mut inv = Vec::new();
             let mut at = 0;
@@ -275,21 +285,23 @@ impl Printer<'_> {
             return v;
         }
         let mut pos = 0;
+        let mut last_end: Option<usize> = None;
         let mut caps = vec![None; self.re.slots()];
         while pos <= line.len() {
             for c in caps.iter_mut() {
                 *c = None;
             }
-            if !self.re.captures_at(line, pos, &mut caps) {
+            if !self.re.captures_at_any(line, pos, &mut caps) {
                 break;
             }
             let (s, e) = (caps[0].unwrap(), caps[1].unwrap());
-            if e > s {
-                v.push((s, e, caps.clone()));
-                pos = e;
-            } else {
-                pos = e + 1;
+            if s == e && last_end == Some(s) {
+                pos = s + 1;
+                continue;
             }
+            v.push((s, e, caps.clone()));
+            last_end = Some(e);
+            pos = if e > s { e } else { e + 1 };
         }
         v
     }
@@ -423,6 +435,60 @@ pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8
         *lineno += memchr::memchr_iter(b'\n', &d[*counted_to..upto]).count() as u64;
         *counted_to = upto;
     };
+    if o.multiline && !o.invert && !o.json && (o.only_matching || o.color || o.replace.is_some()) {
+        let mut lineno = 1u64;
+        let mut counted = 0usize;
+        for (k, h) in hits.iter().enumerate() {
+            if k > 0 && (o.before + o.after) > 0 {
+                p.out.extend_from_slice(b"--\n");
+            }
+            p.header();
+            let region_end = (h.end + 1).min(d.len());
+            let mut pos = h.start;
+            let mut shown = h.start;
+            let mut caps = vec![None; re.slots()];
+            let mut text = Vec::new();
+            loop {
+                for c in caps.iter_mut() {
+                    *c = None;
+                }
+                if pos > region_end || !re.captures_at(&d[..region_end], pos, &mut caps) {
+                    break;
+                }
+                let (s, e) = (caps[0].unwrap(), caps[1].unwrap());
+                if e == s {
+                    pos = next_char(d, e);
+                    continue;
+                }
+                if o.only_matching {
+                    lineno += memchr::memchr_iter(b'\n', &d[counted..s]).count() as u64;
+                    counted = s;
+                    p.prefix(lineno, b':');
+                    p.piece(d, s, e, &caps);
+                    p.out.push(b'\n');
+                } else {
+                    text.extend_from_slice(&d[shown..s]);
+                    let save = std::mem::take(&mut p.out);
+                    p.piece(d, s, e, &caps);
+                    let piece = std::mem::replace(&mut p.out, save);
+                    text.extend_from_slice(&piece);
+                    shown = e;
+                }
+                pos = e;
+            }
+            if !o.only_matching {
+                text.extend_from_slice(&d[shown..h.end.min(d.len())]);
+                lineno += memchr::memchr_iter(b'\n', &d[counted..h.start]).count() as u64;
+                counted = h.start;
+                for (i, l) in text.split(|&b| b == b'\n').enumerate() {
+                    p.prefix(lineno + i as u64, b':');
+                    p.out.extend_from_slice(l);
+                    p.out.push(b'\n');
+                }
+            }
+        }
+        return (p.out, hit);
+    }
     for (k, h) in hits.iter().enumerate() {
         let mut first = h.start;
         for _ in 0..o.before {

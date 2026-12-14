@@ -85,6 +85,10 @@ pub struct SearchArgs {
     pub types_not: Vec<String>,
     #[arg(short = 'n', long, overrides_with = "no_line_number")]
     pub line_number: bool,
+    #[arg(short = 'H', long, overrides_with = "no_filename", help = "always print the file name")]
+    pub with_filename: bool,
+    #[arg(short = 'I', long, overrides_with = "with_filename", help = "never print the file name")]
+    pub no_filename: bool,
     #[arg(short = 'N', long, overrides_with = "line_number")]
     pub no_line_number: bool,
     #[arg(long, overrides_with = "no_heading")]

@@ -1,0 +1,48 @@
+#!/bin/sh
+export GPP_NO_DAEMON=1
+G=${GPP:-$(realpath "$(dirname "$0")/../target/release/gpp")}
+W=$(mktemp -d)
+export GPP_INDEX_DIR=$W/idx
+cd "$W" || exit 1
+fail=0
+same() { name=$1; shift; a=$(eval "$1" 2>/dev/null | md5sum); b=$(eval "$2" 2>/dev/null | md5sum); if [ "$a" = "$b" ]; then echo "ok    $name"; else echo "FAIL  $name"; fail=1; fi; }
+
+printf 'caf\303\251 x\nab\n' > u.txt; cp u.txt u2.txt
+$G replace 'x*' _ u.txt >/dev/null 2>&1
+same "replace with empty matches keeps utf-8 whole" "cat u.txt" "printf '_c_a_f_\303\251_ __\n_a_b_\n'"
+same "replaced file is valid utf-8" "iconv -f UTF-8 -t UTF-8 u.txt >/dev/null && echo valid" "echo valid"
+
+echo keep_me > .foo.gpp-tmp; echo foo > foo
+$G replace foo bar foo >/dev/null 2>&1
+same "existing temp-like file untouched" "cat .foo.gpp-tmp" "echo keep_me"
+
+mkdir t; echo needle > t/a.txt; echo needle > t/.hidden.txt
+$G index t >/dev/null 2>&1
+$G replace needle pin t/.hidden.txt >/dev/null 2>&1
+echo needle > t/.hidden.txt
+$G replace needle pin t >/dev/null 2>&1
+same "explicit hidden replace doesn't leak it into the index" "cat t/.hidden.txt" "echo needle"
+
+same "multiline -o" "printf 'foo\nbar\n' | $G -U -o 'foo\nbar'" "printf 'foo\nbar\n' | rg -U -o 'foo\nbar'"
+same "multiline -r" "printf 'x foo\nbar y\n' | $G -U -r Z 'foo\nbar'" "printf 'x foo\nbar y\n' | rg -U -r Z 'foo\nbar'"
+same "multiline -v -m1" "printf 'foo\nfoo\nb\n' | $G -U -v -m1 foo" "printf 'foo\nfoo\nb\n' | rg -U -v -m1 foo"
+same "multiline -v -q exit" "printf 'foo\nfoo\n' | $G -U -v -q foo; echo \$?" "printf 'foo\nfoo\n' | rg -U -v -q foo; echo \$?"
+
+echo hidden_word > t/.secret
+same "explicit hidden file before index" "$G -c hidden_word t/.secret" "echo 1"
+$G index --full t >/dev/null 2>&1
+same "explicit hidden file after index" "$G -c hidden_word t/.secret" "echo 1"
+same "explicit hidden file with --fresh" "$G --fresh -c hidden_word t/.secret" "echo 1"
+
+: > empty.txt
+same "empty -f file matches nothing" "printf 'x\ny\n' | $G -f empty.txt; echo \$?" "printf 'x\ny\n' | rg -f empty.txt; echo \$?"
+printf 'zz\n\n' > blank.txt
+same "-f with an empty line matches all" "printf 'x\ny\n' | $G -f blank.txt" "printf 'x\ny\n' | rg -f blank.txt"
+
+same "lookahead sees earlier group" "printf 'abcabc\nabcx\n' | $G -P '(abc)(?=\\1)'" "printf 'abcabc\nabcx\n' | rg -P '(abc)(?=\\1)'"
+same "lookahead capture used after" "printf 'abab\nabcd\n' | $G -P '(?=(ab))\\1\\1'" "printf 'abab\nabcd\n' | rg -P '(?=(ab))\\1\\1'"
+same "-o empty matches over utf-8" "printf 'é1é\n' | $G -o '[0-9]*'" "printf 'é1é\n' | rg -o '[0-9]*'"
+
+cd /; rm -rf "$W"
+[ $fail = 0 ] && echo ALL PASS
+exit $fail

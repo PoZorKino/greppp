@@ -172,7 +172,8 @@ impl C {
                 let mut c = C { insts: Vec::new(), subs: Vec::new(), line: self.line };
                 c.emit(node)?;
                 c.insts.push(Inst::Match);
-                let sub = Prog { insts: c.insts, subs: c.subs, memo: true, slots: 2, first: None };
+                let memo = !uses_caps(&c.insts, &c.subs);
+                let sub = Prog { insts: c.insts, subs: c.subs, memo, slots: 2, first: None };
                 self.subs.push(sub);
                 let back = if *ahead { None } else { max_len(node) };
                 self.push(Inst::Around { sub: self.subs.len() - 1, ahead: *ahead, negate: *negate, back })?;
@@ -180,6 +181,10 @@ impl C {
         }
         Ok(())
     }
+}
+
+fn uses_caps(insts: &[Inst], subs: &[Prog]) -> bool {
+    insts.iter().any(|i| matches!(i, Inst::Backref { .. } | Inst::Around { .. })) || subs.iter().any(|p| uses_caps(&p.insts, &p.subs))
 }
 
 fn first_bytes(insts: &[Inst]) -> Option<Box<[bool; 256]>> {
@@ -239,8 +244,8 @@ pub fn compile(n: &Node, groups: usize, line: bool) -> Result<Prog, String> {
     c.push(Inst::Save(1))?;
     c.push(Inst::Match)?;
     let first = first_bytes(&c.insts);
-    let has_backref = c.insts.iter().any(|i| matches!(i, Inst::Backref { .. }));
-    Ok(Prog { insts: c.insts, subs: c.subs, memo: !has_backref, slots: (groups + 1) * 2, first })
+    let memo = !uses_caps(&c.insts, &c.subs);
+    Ok(Prog { insts: c.insts, subs: c.subs, memo, slots: (groups + 1) * 2, first })
 }
 
 #[inline]
@@ -456,16 +461,24 @@ impl Run<'_> {
                     }
                     Inst::Around { sub, ahead, negate, back } => {
                         let sub = &self.prog.subs[*sub];
-                        let ok = if *ahead {
-                            sub_match(sub, h, pos, None)
+                        let found = if *ahead {
+                            sub_match(sub, h, pos, None, &sc.caps)
                         } else {
                             let lo = match back {
                                 Some(m) => pos.saturating_sub(*m),
                                 None => 0,
                             };
-                            (lo..=pos).rev().any(|s| sub_match(sub, h, s, Some(pos)))
+                            (lo..=pos).rev().find_map(|s| sub_match(sub, h, s, Some(pos), &sc.caps))
                         };
-                        if ok != *negate {
+                        if found.is_some() != *negate {
+                            if let Some(newcaps) = found.filter(|_| !*negate) {
+                                for (slot, v) in newcaps.into_iter().enumerate().skip(2) {
+                                    if slot < sc.caps.len() && sc.caps[slot] != v {
+                                        sc.stack.push(Job::Restore(slot, sc.caps[slot]));
+                                        sc.caps[slot] = v;
+                                    }
+                                }
+                            }
                             pc += 1;
                             continue;
                         }
@@ -484,9 +497,9 @@ impl Run<'_> {
     }
 }
 
-fn sub_match(prog: &Prog, h: &[u8], s: usize, must_end: Option<usize>) -> bool {
+fn sub_match(prog: &Prog, h: &[u8], s: usize, must_end: Option<usize>, caps: &[Option<usize>]) -> Option<Vec<Option<usize>>> {
     let mut sc = Scratch::default();
-    sc.caps = vec![None; 2];
+    sc.caps = caps.to_vec();
     let width = h.len() - s + 1;
     let bits = width * prog.insts.len();
     let memo = prog.memo && bits <= MEMO_BITS;
@@ -494,15 +507,19 @@ fn sub_match(prog: &Prog, h: &[u8], s: usize, must_end: Option<usize>) -> bool {
         sc.visited = vec![0; bits.div_ceil(64)];
     }
     let mut run = Run { prog, hay: h, base: s, width, memo, must_end, steps: 0 };
-    run.attempt(s, &mut sc)
+    run.attempt(s, &mut sc).then_some(sc.caps)
 }
 
 pub fn search(prog: &Prog, hay: &[u8], start: usize, out: &mut [Option<usize>]) -> bool {
+    search_mode(prog, hay, start, out, true)
+}
+
+pub fn search_mode(prog: &Prog, hay: &[u8], start: usize, out: &mut [Option<usize>], boundary: bool) -> bool {
     if start > hay.len() {
         return false;
     }
     with_scratch(|sc| {
-        let n = out.len().max(if prog.memo { 2 } else { prog.slots });
+        let n = out.len().max(prog.slots);
         sc.caps.clear();
         sc.caps.resize(n, None);
         let width = hay.len() - start + 1;
@@ -516,6 +533,9 @@ pub fn search(prog: &Prog, hay: &[u8], start: usize, out: &mut [Option<usize>]) 
         let mut run = Run { prog, hay, base: start, width, memo, must_end: None, steps: 0 };
         let mut s = start;
         loop {
+            while boundary && s < hay.len() && s > 0 && hay[s] & 0xC0 == 0x80 && hay[s - 1] >= 0x80 {
+                s += 1;
+            }
             if let Some(fb) = &prog.first {
                 while s < hay.len() && !fb[hay[s] as usize] {
                     s += 1;

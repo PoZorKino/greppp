@@ -196,6 +196,10 @@ impl Regex {
         exec::search(&self.prog, hay, start, caps)
     }
 
+    pub fn captures_at_any(&self, hay: &[u8], start: usize, caps: &mut [Option<usize>]) -> bool {
+        exec::search_mode(&self.prog, hay, start, caps, false)
+    }
+
     pub fn find_at(&self, hay: &[u8], start: usize) -> Option<(usize, usize)> {
         let mut caps = [None, None];
         if exec::search(&self.prog, hay, start, &mut caps) {

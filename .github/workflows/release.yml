@@ -24,6 +24,10 @@ jobs:
       - run: cargo build --release --locked
       - if: runner.os == 'Linux'
         run: sh tests/e2e.sh </dev/null
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y ripgrep
+          sh tests/regress.sh </dev/null
       - if: runner.os == 'Windows'
         shell: pwsh
         run: ./tests/usn-smoke.ps1

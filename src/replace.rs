@@ -83,10 +83,18 @@ fn replace_in(m: &Regex, hay: &[u8], rep: &[u8], literal: bool, dst: &mut Vec<u8
         }
         n += 1;
         last = e;
-        pos = if e > s { e } else { e + 1 };
+        pos = if e > s { e } else { next_char(hay, e) };
     }
     dst.extend_from_slice(&hay[last.min(hay.len())..]);
     n
+}
+
+fn next_char(h: &[u8], i: usize) -> usize {
+    let mut j = i + 1;
+    while j < h.len() && h[j] & 0xC0 == 0x80 {
+        j += 1;
+    }
+    j
 }
 
 fn rewrite(m: &Regex, data: &[u8], rep: &[u8], literal: bool, multiline: bool) -> Option<(Vec<u8>, Change)> {
@@ -149,12 +157,22 @@ fn unescape(s: &str) -> Vec<u8> {
 
 fn write_in_place(path: &Path, data: &[u8]) -> Result<()> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = path.with_file_name(format!(".{name}.gpp-tmp"));
     let perms = std::fs::metadata(path)?.permissions();
+    let mut k = 0u32;
+    let (tmp, mut f) = loop {
+        let tmp = path.with_file_name(format!(".{name}.gpp-tmp-{}-{k}", std::process::id()));
+        match std::fs::File::options().write(true).create_new(true).open(&tmp) {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && k < 1000 => k += 1,
+            Err(e) => return Err(e.into()),
+        }
+    };
     {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
+        let r = f.write_all(data).and_then(|_| f.sync_all());
+        if let Err(e) = r {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
     }
     std::fs::set_permissions(&tmp, perms)?;
     std::fs::rename(&tmp, path).inspect_err(|_| {
@@ -257,6 +275,11 @@ fn go(a: &ReplaceArgs, query: &Query, m: Regex) -> Result<i32> {
         }
         for (root, paths) in by_root {
             if let Ok(mut st) = Store::open_root(&root) {
+                let mut filter = crate::daemon::Filter::new(st.cfg.clone());
+                let paths: Vec<PathBuf> = paths.into_iter().filter(|p| filter.allowed(p)).collect();
+                if paths.is_empty() {
+                    continue;
+                }
                 let mut b = scan::index_paths(&st.cfg, paths);
                 st.commit(&mut b)?;
             }
