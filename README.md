@@ -10,7 +10,7 @@ gpp 'sendRequest\(.*TL_' ~/code/app
 gpp -i -w nullptr
 ```
 
-- searching a folder with no index indexes it first (not for `~` or `/`), so there's no setup step
+- no setup step: searching a folder with no index answers right away with a plain parallel scan (rg speed) and starts indexing it in the background, every search after that is instant. `~` and `/` only get the scan
 - `gpp index [dir]` builds or refreshes the index, current folder by default (`--full` to rebuild, `--mem-mb 768` RAM budget, `--hidden`, `--no-ignore`, `--max-filesize-mb 16`)
 - a pattern that isn't valid regex (like `-> {`) is searched as plain text
 - `gpp daemon [dir...]` watches every indexed folder (or the ones given) and keeps the index live, edits show up in ~150 ms
@@ -64,7 +64,6 @@ daemon, 14k file tree: single edit visible in 140 ms, 5000 new files in 450 ms, 
 
 ## not yet
 
-- search while the first index is still building
 - windows USN journal, whole-drive mode
 - sparse n-grams for better plans on regexes like `\w+Foo`
 

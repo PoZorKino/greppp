@@ -85,6 +85,34 @@ pub fn find(target: &Path) -> Option<PathBuf> {
     target.ancestors().find(|p| store_dir(p).join("MANIFEST").is_file()).map(Path::to_path_buf)
 }
 
+const BUILDING: &str = "building";
+
+pub fn building(root: &Path) -> bool {
+    let dir = store_dir(root);
+    if let Ok(f) = File::options().read(true).write(true).open(dir.join("write.lock")) {
+        if f.try_lock().is_err() {
+            return true;
+        }
+    }
+    std::fs::metadata(dir.join(BUILDING))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .map(|age| age < Duration::from_secs(30))
+        .unwrap_or(false)
+}
+
+pub fn mark_building(root: &Path) -> Result<()> {
+    let dir = store_dir(root);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join(BUILDING), b"")?;
+    Ok(())
+}
+
+pub fn clear_building(root: &Path) {
+    let _ = std::fs::remove_file(store_dir(root).join(BUILDING));
+}
+
 pub fn all() -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(cache_dir()) else { return Vec::new() };
     let mut v: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.join("MANIFEST").is_file()).collect();
@@ -241,6 +269,7 @@ impl Store {
             seg::WriteStats { bytes: s.len() as u64, trigrams: s.ntri, postings: 0 }
         };
         store.gc();
+        clear_building(&store.cfg.root);
         Ok((
             store,
             BuildReport {
