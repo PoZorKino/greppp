@@ -86,6 +86,25 @@ same kernel, zoekt `zoekt-index -parallelism 16 -disable_ctags`, searched with t
 
 zoekt is built to run as a server that keeps its shards loaded, and it also ranks results and does symbol search, so the cli numbers undersell its search side. index time and size are what they are.
 
+### vs qgrep and codesearch
+
+same kernel, warm, best of 5. qgrep set to index every file (its default config skips files like `Kconfig` and `Makefile`), codesearch is `cindex` / `csearch -n`:
+
+| | rg | csearch | qgrep | gpp |
+|---|---|---|---|---|
+| index time | - | 15.4 s | 2.9 s | 1.3 s |
+| index size | - | 171 MB | 362 MB | 152 MB |
+| peak RAM while indexing | - | 256 MB | 368 MB | ~600 MB |
+| `kmem_cache_alloc_node` | 88 ms | 33 ms | 19 ms | 5 ms |
+| `-w EXPORT_SYMBOL_GPL` | 93 ms | 219 ms | 84 ms | 12 ms |
+| `spin_lock_irqsave\(&.*->lock` | 91 ms | 163 ms | 47 ms | 10 ms |
+| `-i drm_atomic_helper_commit` | 101 ms | 33 ms | 20 ms | 5 ms |
+| `copy_from_user\|copy_to_user` | 97 ms | 174 ms | 46 ms | 19 ms |
+| string that isn't there | 92 ms | 2 ms | 11 ms | 4 ms |
+| `irq` (241k matching lines) | 96 ms | 928 ms | 124 ms | 45 ms |
+
+csearch and qgrep find 2 extra lines on `\bEXPORT_SYMBOL_GPL\b` and slightly different counts on `irq`, their word boundaries and binary handling differ from rg. qgrep also has a watch mode, codesearch needs a full `cindex` rerun.
+
 daemon, 14k file tree: single edit visible in 140 ms, 5000 new files in 450 ms, `rm -rf` of them in 75 ms.
 
 ## not yet
