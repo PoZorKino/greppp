@@ -1,8 +1,10 @@
 # greppp
 
-grep with an index. `gpp` keeps a trigram index of every text file under a folder, so a search only opens the few files that can match, then runs its own regex engine on them. output is the same as `rg -n`, `tests/parity.sh` checks that line for line.
+grep with an index. `gpp` keeps a trigram index of text files under a folder. It uses the index to narrow the candidate files, then runs libtre through the Rust `tre-regex` crate.
 
-the matcher is greppp's own: regex parser, backtracking engine with a visited bitset (linear time, like RE2's BitState), literal prefilters, unicode tables generated from Unicode 16, searcher and printer. no ripgrep or regex crates.
+Patterns use TRE extended regular expressions. TRE picks the longest match at the leftmost position, so `a|ab` matches all of `ab`. Backreferences like `(abc)\1` work directly. TRE also supports approximate matching, for example `(hello){~1}` allows one edit. Lookarounds, named groups, Unicode property escapes and the old `-P` flag are unsupported. Character classes and case folding depend on the character locale.
+
+For common patterns, `regex-syntax` supplies hints for trigram and literal filtering. Patterns outside that shared syntax, including approximate matches and backreferences, go through TRE without those filters.
 
 ```
 cd ~/code
@@ -12,14 +14,14 @@ gpp 'sendRequest\(.*TL_' ~/code/app
 gpp -i -w nullptr
 ```
 
-- no setup step: searching a folder with no index answers right away with a plain parallel scan (rg speed) and starts indexing it in the background, every search after that is instant. `~` and `/` only get the scan
+- no setup step: searching a folder with no index answers right away with a plain parallel scan and starts indexing it in the background, every search after that is instant. `~` and `/` only get the scan
 - `gpp index [dir]` builds or refreshes the index, current folder by default (`--full` to rebuild, `--mem-mb 768` RAM budget, `--hidden`, `--no-ignore`, `--max-filesize-mb 16`)
-- `gpp replace <pattern> <replacement> [path...]` rewrites matches in place and only opens the files the index says can match. same flags as search (`-i -S -F -w -P -U -g -t -T`), `$1` / `${name}` in the replacement, `--dry-run` shows `- old` / `+ new` without writing. the index is updated right after, so the next search sees the new text
-- a pattern that isn't valid regex (like `-> {`) is searched as plain text
+- `gpp replace <pattern> <replacement> [path...]` rewrites matches in place and only opens the files the index says can match. same flags as search (`-i -S -F -w -U -g -t -T`), `$1` / `${2}` in the replacement, `--dry-run` shows `- old` / `+ new` without writing. the index is updated right after, so the next search sees the new text
+- search treats invalid patterns like `-> {` as plain text and prints a warning. `replace` rejects invalid patterns.
 - `gpp daemon [dir...]` watches every indexed folder (or the ones given) and keeps the index live, edits show up in ~150 ms. the first `gpp` command starts it in the background by itself (`GPP_NO_DAEMON=1` turns that off)
 - `gpp list` shows indexed folders, their size and whether a daemon has them
 - `gpp forget [dir]` deletes the index covering a folder, `--all` for every one. indexing a folder removes indexes nested inside it, and indexing a folder that's already inside an index refreshes the outer one
-- search flags work like rg: `-i` `-S` `-F` `-w` `-P` (lookarounds, backreferences) `-U` (multiline) `-v` `-l` `-c` `-o` `-m NUM` `-A/-B/-C NUM` `-g GLOB` `-t/-T TYPE` `-n/-N` `--heading/--no-heading` `-q` `-r TEXT` `-e` `-f FILE` `-a` `-E ENCODING` `--pre CMD` `--sort path|modified` `--files` `--json` `--color`, several paths, a config file (`~/.config/gpp/config` or `$GPP_CONFIG_PATH`, one flag per line, `--no-config` skips it) at once, and `cmd | gpp pattern` reads stdin. plus `--fresh` and `--stats`. `tests/parity.sh` checks them against rg line for line
+- search flags work like rg: `-i` `-S` `-F` `-w` `-U` (multiline) `-v` `-l` `-c` `-o` `-m NUM` `-A/-B/-C NUM` `-g GLOB` `-t/-T TYPE` `-n/-N` `--heading/--no-heading` `-q` `-r TEXT` `-e` `-f FILE` `-a` `-E ENCODING` `--pre CMD` `--sort path|modified` `--files` `--json` `--color`, several paths, a config file (`~/.config/gpp/config` or `$GPP_CONFIG_PATH`, one flag per line, `--no-config` skips it) at once, and `cmd | gpp pattern` reads stdin. plus `--fresh` and `--stats`. `tests/parity.sh` checks them against rg line for line
 
 without a daemon, `--fresh` does a quick stat scan first (~0.2 s on 40k files) so results are never stale.
 
@@ -47,6 +49,8 @@ without a running daemon the names index is rebuilt when it's older than 30 s (a
 
 ## install
 
+The default build compiles bundled TRE. Install a C compiler, make, autoconf, automake, libtool, gettext with autopoint, and libclang for bindgen. On Debian or Ubuntu run `sudo apt install build-essential autoconf automake libtool gettext autopoint libclang-dev`.
+
 ```
 cargo install greppp
 ```
@@ -68,9 +72,11 @@ systemctl --user enable --now gpp-daemon
 
 ## windows
 
-builds for windows with plain `cargo install`, there's no C code. on NTFS, `gpp index`, `--fresh` and daemon start read the USN change journal from where the last run left off, so they only look at files that changed instead of re-stat'ing the whole tree. if the drive has no change journal yet, gpp turns one on (needs admin, like Everything does). it falls back to a full scan when the journal can't be read or was reset, `GPP_DEBUG=1` says why. CI runs this on github's windows runners.
+Use the Rust GNU toolchain with MinGW and MSYS2 for the bundled TRE build. On NTFS, `gpp index`, `--fresh` and daemon start read the USN change journal from where the last run left off, so they only look at files that changed instead of re-stat'ing the whole tree. if the drive has no change journal yet, gpp turns one on (needs admin, like Everything does). it falls back to a full scan when the journal can't be read or was reset, `GPP_DEBUG=1` says why. CI runs this on github's windows runners.
 
 ## numbers
+
+These measurements predate the switch to TRE.
 
 linux kernel, 97k files, 1.6 GB of text, nvme, 16 cores:
 
@@ -148,16 +154,14 @@ daemon, 14k file tree: single edit visible in 140 ms, 5000 new files in 450 ms, 
 
 ## known limitations
 
-- patterns with no 3-character literal (`a.*b`, `\w+`, `-v`) give the index nothing to look up, so they read every file and run at rg speed. every trigram index (zoekt, codesearch, qgrep) has this
+- patterns with no 3-character literal (`a.*b`, `\w+`, `-v`) give the index nothing to look up, so they read every file. every trigram index (zoekt, codesearch, qgrep) has this
 - `gpp fsmonitor`: on huge repos git still walks its own untracked cache, so expect ~3-4x on `git status`, not 10x. if your git has its own fsmonitor daemon (2.4x+), `--install` uses that, it's a bit faster than any hook
 - if the folder has more subfolders than `fs.inotify.max_user_watches`, the daemon falls back to rescanning it every 30 s and prints the `sysctl` line to raise the limit
 - the binary is called `gpp`, which clashes with the unrelated `gpp` preprocessor package on some distros
 - the index lives in `~/.cache/gpp` and takes about 10% of the text size, indexing peaks around 400 MB of RAM (`--mem-mb` changes it)
 - windows: the USN journal path runs in CI on github's windows runners, still few real-world reports. macOS builds and passes tests but has had little real use
 - giant generated files (like the 5-16 MB AMD register headers in linux) contain almost every 3-letter combination, so they're candidates for most queries. sparse n-grams would fix that and aren't done yet
-- the regex engine is a backtracker: full scans with no literal to look for (`-v`, `[0-9]{10}`) run about 1-2x rg's time instead of faster. indexed searches don't notice
-- patterns that only ever match an empty string (`^`, `$`, `^$`) combined with `-U -o`, `-U -C` or an unterminated last line print slightly differently from rg, whose own output there isn't consistent (`rg -U -c '$'` and `rg -c '$'` disagree). `tests/fuzz.py` diffs 4750 other pattern/flag/input combinations against rg and finds no difference
-- unicode: `\w`, `\d`, `\p{L}`-style general categories and case folding come from Unicode 16 tables. script classes like `\p{Greek}` aren't supported. `-P` supports lookarounds and backreferences, not the rest of PCRE (no recursion, no atomic groups beyond `(?>...)` as a plain group)
+- patterns that only ever match an empty string (`^`, `$`, `^$`) combined with `-U -o`, `-U -C` or an unterminated last line print slightly differently from rg, whose own output there isn't consistent (`rg -U -c '$'` and `rg -c '$'` disagree). `tests/fuzz.py` diffs shared patterns and flags against rg
 
 ## license
 

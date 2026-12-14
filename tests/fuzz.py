@@ -3,7 +3,7 @@ G = os.environ.get("GPP") or os.path.join(os.path.dirname(os.path.abspath(__file
 env = dict(os.environ, GPP_NO_DAEMON="1")
 random.seed(7)
 inputs = [b"foo\nbar\nbaz\n", b"foo\nbar", b"\n\nfoo\n\n", b"caf\xc3\xa9 foo\nx\n", b"aaa\nbbb\naaa\n", b"foo bar foo\nfoofoo\n", b"x\nfoo\nbar\nfoo\nbar\ny\n", b"", b"\n", b"a\r\nfoo\r\nb\r\n"]
-patterns = ["foo", "o", "x*", "^", "$", "^$", "o\\nb", "foo\\n", "\\nbar", "[a-z]+", "\\w+", "\\bfoo\\b", "(fo)(o)", "a|foo", ".", "(?s).", "é", "[^a]", "\\s"]
+patterns = ["foo", "o", "x*", "^", "$", "^$", "o\\nb", "foo\\n", "\\nbar", "[a-z]+", "\\w+", "\\bfoo\\b", "(fo)(o)", "a|foo", ".", "é", "[^a]", "\\s"]
 flags = [[], ["-n"], ["-o"], ["-c"], ["-v"], ["-i"], ["-w"], ["-m1"], ["-C1"], ["-r", "<$0>"], ["-o", "-r", "$1"], ["-U"], ["-U", "-o"], ["-U", "-n"], ["-U", "-v"], ["-U", "-C1"], ["-U", "-r", "Z"], ["-U", "-c"], ["-l"], ["-n", "-A1"], ["-n", "-B1"], ["-U", "-o", "-n"], ["-U", "-m1"], ["-v", "-c"], ["-F"]]
 known = {("-U", "-o"), ("-U", "-o", "-n"), ("-U", "-C1"), ("-o",), ("-o", "-r", "$1"), ("-U", "-c")}
 empty_only = {"^", "$", "^$"}

@@ -1,4 +1,4 @@
-use crate::engine::Regex;
+use crate::engine::{next_char, Regex};
 use std::io::Read;
 use std::path::Path;
 
@@ -107,14 +107,6 @@ struct Hit {
     end: usize,
 }
 
-fn next_char(h: &[u8], i: usize) -> usize {
-    let mut j = i + 1;
-    while j < h.len() && h[j] & 0xC0 == 0x80 {
-        j += 1;
-    }
-    j
-}
-
 fn line_end(d: &[u8], at: usize) -> usize {
     memchr::memchr(b'\n', &d[at..]).map(|i| at + i).unwrap_or(d.len())
 }
@@ -176,39 +168,22 @@ fn matched_lines(o: &Opts, re: &Regex, d: &[u8]) -> Vec<Hit> {
         }
         return out;
     }
-    if !o.invert && re.has_literal() {
-        let mut scan = re.lit_scan().unwrap();
-        let mut pos = 0;
-        while pos < d.len() {
-            let Some(i) = scan.next_at(d, pos) else { break };
-            let ls = line_start(d, i);
-            let le = line_end(d, i);
-            if re.find_at(&d[ls..le], 0).is_some() {
-                out.push(Hit { start: ls, end: le });
-                if out.len() as u64 >= limit {
-                    break;
-                }
-            }
-            pos = le + 1;
-        }
-        return out;
+    let matches = re.candidate_lines(d)
+        .filter(|&(start, end)| re.matches_candidate(&d[start..end]));
+    if !o.invert {
+        return matches.take(limit as usize).map(|(start, end)| Hit { start, end }).collect();
     }
     let mut at = 0;
-    while at < d.len() {
-        let le = line_end(d, at);
-        let line = &d[at..le];
-        let hit = if re.has_literal() && re.find_literal(line, 0) == Some(usize::MAX) {
-            false
-        } else {
-            re.find_at(line, 0).is_some()
-        };
-        if hit != o.invert {
+    for (start, end) in matches.chain(std::iter::once((d.len(), d.len()))) {
+        while at < start {
+            let le = line_end(d, at);
             out.push(Hit { start: at, end: le });
             if out.len() as u64 >= limit {
-                break;
+                return out;
             }
+            at = le + 1;
         }
-        at = le + 1;
+        at = end + 1;
     }
     out
 }
@@ -294,10 +269,7 @@ impl Printer<'_> {
         let mut last_end: Option<usize> = None;
         let mut caps = vec![None; self.re.slots()];
         while pos <= line.len() {
-            for c in caps.iter_mut() {
-                *c = None;
-            }
-            if !self.re.captures_at_any(line, pos, &mut caps) {
+            if !self.re.captures_at(line, pos, &mut caps) {
                 break;
             }
             let (s, e) = (caps[0].unwrap(), caps[1].unwrap());
@@ -355,10 +327,7 @@ impl Printer<'_> {
             }
         };
         while pos <= end {
-            for c in caps.iter_mut() {
-                *c = None;
-            }
-            if !self.re.captures_at_any(&d[..(end + 1).min(d.len())], pos, &mut caps) {
+            if !self.re.captures_at(&d[..(end + 1).min(d.len())], pos, &mut caps) {
                 break;
             }
             let (s, e) = (caps[0].unwrap(), caps[1].unwrap());
@@ -366,7 +335,7 @@ impl Printer<'_> {
                 break;
             }
             if s == e && last_end == Some(s) {
-                pos = s + 1;
+                pos = next_char(d, s);
                 continue;
             }
             let piece = self.piece_bytes(d, s, e, &caps);
@@ -383,7 +352,7 @@ impl Printer<'_> {
                 shown = e;
             }
             last_end = Some(e);
-            pos = if e > s { e } else { e + 1 };
+            pos = if e > s { e } else { next_char(d, e) };
         }
         if !self.o.only_matching {
             if shown < end {

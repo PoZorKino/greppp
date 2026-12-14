@@ -51,8 +51,6 @@ pub struct SearchArgs {
     pub fixed_strings: bool,
     #[arg(short = 'w', long)]
     pub word_regexp: bool,
-    #[arg(short = 'P', long, help = "use PCRE2 (lookarounds, backreferences)")]
-    pub pcre2: bool,
     #[arg(short = 'U', long, help = "let matches span lines")]
     pub multiline: bool,
     #[arg(short = 'v', long)]
@@ -65,7 +63,7 @@ pub struct SearchArgs {
     pub only_matching: bool,
     #[arg(short = 'q', long, help = "print nothing, exit 0 on the first match")]
     pub quiet: bool,
-    #[arg(short = 'r', long, value_name = "TEXT", help = "show matches replaced with TEXT ($1, ${name} work), files are not changed")]
+    #[arg(short = 'r', long, value_name = "TEXT", help = "show matches replaced with TEXT ($0, $1, ${2}, $$), files are not changed")]
     pub replace: Option<String>,
     #[arg(long, help = "list the files that would be searched, from the index when there is one")]
     pub files: bool,
@@ -279,6 +277,9 @@ fn sub<T: Parser>(name: &str, args: &[OsString]) -> T {
 }
 
 fn main() {
+    // TRE uses the C character locale for multibyte input and case folding.
+    // Set it once, before starting any worker threads.
+    unsafe { libc::setlocale(libc::LC_CTYPE, c"".as_ptr()) };
     let args: Vec<OsString> = std::env::args_os().collect();
     let first = args.get(1).and_then(|a| a.to_str()).unwrap_or("");
     if !matches!(first, "daemon" | "fsmonitor" | "forget" | "list" | "--help" | "-h" | "--version" | "-V" | "") {
