@@ -27,8 +27,12 @@ memmap2 = "0.9"
 rayon = "1"
 regex-syntax = "0.8"
 termcolor = "1"
-grep-pcre2 = "0.1"
+grep-pcre2 = { version = "0.1", optional = true }
 notify = "8"
+
+[features]
+default = ["pcre2"]
+pcre2 = ["dep:grep-pcre2"]
 
 [profile.release]
 lto = "fat"

@@ -315,16 +315,22 @@ pub fn run(args: SearchArgs) -> Result<i32> {
     let query = if args.invert_match { Query::All } else { query };
 
     if args.pcre2 {
-        let m = grep_pcre2::RegexMatcherBuilder::new()
-            .caseless(ci)
-            .word(args.word_regexp)
-            .multi_line(true)
-            .utf(true)
-            .ucp(true)
-            .jit_if_available(true)
-            .build(&pattern)?;
-        go(&args, query, m)
-    } else {
+        #[cfg(feature = "pcre2")]
+        {
+            let m = grep_pcre2::RegexMatcherBuilder::new()
+                .caseless(ci)
+                .word(args.word_regexp)
+                .multi_line(true)
+                .utf(true)
+                .ucp(true)
+                .jit_if_available(true)
+                .build(&pattern)?;
+            return go(&args, query, m);
+        }
+        #[cfg(not(feature = "pcre2"))]
+        anyhow::bail!("this build has no PCRE2 support (built without the pcre2 feature)");
+    }
+    {
         let m = grep_regex::RegexMatcherBuilder::new()
             .case_insensitive(ci)
             .word(args.word_regexp)
