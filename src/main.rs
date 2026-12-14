@@ -5,6 +5,8 @@ mod scan;
 mod search;
 mod seg;
 mod store;
+#[cfg(windows)]
+mod usn;
 
 use clap::Parser;
 use std::ffi::OsString;

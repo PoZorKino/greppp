@@ -14,14 +14,14 @@ use std::time::{Duration, Instant};
 const SETTLE: Duration = Duration::from_millis(100);
 const MAX_BATCH: Duration = Duration::from_secs(1);
 
-struct Filter {
+pub(crate) struct Filter {
     cfg: Config,
     cache: PathBuf,
     children: HashMap<PathBuf, (HashSet<OsString>, HashSet<OsString>)>,
 }
 
 impl Filter {
-    fn new(cfg: Config) -> Filter {
+    pub(crate) fn new(cfg: Config) -> Filter {
         Filter { cfg, cache: cache_dir(), children: HashMap::new() }
     }
 
@@ -59,7 +59,7 @@ impl Filter {
         r
     }
 
-    fn allowed(&mut self, p: &Path) -> bool {
+    pub(crate) fn allowed(&mut self, p: &Path) -> bool {
         if p.starts_with(&self.cache) {
             return false;
         }

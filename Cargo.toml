@@ -38,3 +38,6 @@ pcre2 = ["dep:grep-pcre2"]
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_Security"] }

@@ -44,6 +44,10 @@ curl -sL https://raw.githubusercontent.com/PoZorKino/greppp/main/contrib/gpp-dae
 systemctl --user enable --now gpp-daemon
 ```
 
+## windows
+
+builds for windows (`--no-default-features` drops pcre2 if you have no C compiler). on NTFS, `gpp index`, `--fresh` and daemon start read the USN change journal from where the last run left off, so they only look at files that changed instead of re-stat'ing the whole tree. it falls back to a full scan when the journal isn't readable or was reset. this part is new and hasn't been run on real windows yet, reports welcome.
+
 ## numbers
 
 linux kernel, 97k files, 1.6 GB of text, nvme, 16 cores:
@@ -122,7 +126,7 @@ daemon, 14k file tree: single edit visible in 140 ms, 5000 new files in 450 ms, 
 
 ## not yet
 
-- windows USN journal, whole-drive mode
+- whole-drive mode
 - sparse n-grams for better plans on regexes like `\w+Foo`
 
 ## license

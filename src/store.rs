@@ -282,6 +282,8 @@ impl Store {
                 Err(e) => *failed.lock().unwrap() = Some(e),
             }
         };
+        #[cfg(windows)]
+        let usn_pos = crate::usn::position(&cfg.root);
         let rest = scan::full(&cfg, mem_budget, &write_part);
         let mut tail = Builder::default();
         for b in rest {
@@ -298,6 +300,10 @@ impl Store {
         let parts = names.len();
 
         cfg.save(&dir)?;
+        #[cfg(windows)]
+        if let Some(p) = &usn_pos {
+            crate::usn::save(&dir, p);
+        }
         write_manifest(&dir, &names)?;
         let mut store = Store { dir, cfg, segs: Vec::new() };
         store.reload()?;
@@ -487,6 +493,98 @@ impl Store {
     }
 
     pub fn reconcile(&mut self) -> Result<Delta> {
+        #[cfg(windows)]
+        {
+            if let crate::usn::Since::Paths(paths, pos) = crate::usn::changes_since(&self.dir, &self.cfg.root) {
+                let ignore_changed = paths.iter().any(|p| {
+                    matches!(p.file_name().and_then(|n| n.to_str()), Some(".gitignore" | ".ignore" | ".rgignore"))
+                });
+                if !ignore_changed {
+                    let d = self.apply_paths(paths)?;
+                    crate::usn::save(&self.dir, &pos);
+                    return Ok(d);
+                }
+            }
+            let pos = crate::usn::position(&self.cfg.root);
+            let d = self.full_reconcile()?;
+            if let Some(p) = &pos {
+                crate::usn::save(&self.dir, p);
+            }
+            return Ok(d);
+        }
+        #[cfg(not(windows))]
+        self.full_reconcile()
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn apply_paths(&mut self, paths: Vec<PathBuf>) -> Result<Delta> {
+        let start = Instant::now();
+        let live = self.live();
+        let mut filter = crate::daemon::Filter::new(self.cfg.clone());
+        let mut upsert: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+        let mut tomb: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let (mut added, mut changed) = (0, 0);
+        for p in paths {
+            let rel = scan::rel_string(&self.cfg.root, &p);
+            if rel.is_empty() || !p.starts_with(&self.cfg.root) {
+                continue;
+            }
+            match std::fs::symlink_metadata(&p) {
+                Ok(m) if m.is_file() => {
+                    if filter.allowed(&p) {
+                        match live.get(&rel) {
+                            Some(&(sz, mt)) if sz == m.len() && mt == scan::mtime_of(&m) => {}
+                            Some(_) => {
+                                changed += 1;
+                                upsert.insert(p);
+                            }
+                            None => {
+                                added += 1;
+                                upsert.insert(p);
+                            }
+                        }
+                    }
+                }
+                Ok(m) if m.is_dir() => {
+                    if filter.allowed(&p) {
+                        for (r, sz, mt) in scan::stat_walk(&self.cfg, &p) {
+                            match live.get(&r) {
+                                Some(&v) if v == (sz, mt) => {}
+                                Some(_) => {
+                                    changed += 1;
+                                    upsert.insert(self.cfg.root.join(&r));
+                                }
+                                None => {
+                                    added += 1;
+                                    upsert.insert(self.cfg.root.join(&r));
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    if live.contains_key(&rel) {
+                        tomb.insert(rel);
+                    } else {
+                        let pre = format!("{rel}/");
+                        tomb.extend(live.keys().filter(|k| k.starts_with(&pre)).cloned());
+                    }
+                }
+            }
+        }
+        let removed = tomb.len();
+        if !upsert.is_empty() || !tomb.is_empty() {
+            let mut b = scan::index_paths(&self.cfg, upsert.into_iter().collect());
+            for r in tomb {
+                b.add(Doc::tombstone(r), &[]);
+            }
+            self.commit(&mut b)?;
+        }
+        Ok(Delta { added, changed, removed, secs: start.elapsed().as_secs_f64() })
+    }
+
+    fn full_reconcile(&mut self) -> Result<Delta> {
         let start = Instant::now();
         let live = self.live();
         let found = scan::stat_walk(&self.cfg, &self.cfg.root);
@@ -520,5 +618,54 @@ impl Store {
             self.commit(&mut b)?;
         }
         Ok(Delta { added, changed, removed, secs: start.elapsed().as_secs_f64() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_paths_matches_a_full_rescan() {
+        let base = std::env::temp_dir().join(format!("gpp-apply-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("tree");
+        std::fs::create_dir_all(root.join("dir/deep")).unwrap();
+        std::fs::create_dir_all(root.join("gone")).unwrap();
+        std::fs::write(root.join("keep.txt"), "keep_me").unwrap();
+        std::fs::write(root.join("edit.txt"), "old_text").unwrap();
+        std::fs::write(root.join("del.txt"), "delete_me").unwrap();
+        std::fs::write(root.join("gone/a.txt"), "gone_a").unwrap();
+        std::fs::write(root.join("gone/b.txt"), "gone_b").unwrap();
+        std::env::set_var("GPP_INDEX_DIR", base.join("idx"));
+        let root = root.canonicalize().unwrap();
+        let (mut st, _) = Store::build(Config::new(root.clone()), 64 << 20).unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(root.join("edit.txt"), "new_text_longer").unwrap();
+        std::fs::remove_file(root.join("del.txt")).unwrap();
+        std::fs::remove_dir_all(root.join("gone")).unwrap();
+        std::fs::write(root.join("dir/deep/new.txt"), "fresh_file").unwrap();
+        std::fs::create_dir_all(root.join("moved/x")).unwrap();
+        std::fs::write(root.join("moved/x/y.txt"), "moved_in").unwrap();
+
+        let d = st
+            .apply_paths(vec![
+                root.join("edit.txt"),
+                root.join("del.txt"),
+                root.join("gone"),
+                root.join("dir/deep/new.txt"),
+                root.join("moved"),
+                root.join("keep.txt"),
+            ])
+            .unwrap();
+        assert_eq!((d.added, d.changed, d.removed), (2, 1, 3));
+
+        let mut got: Vec<(String, (u64, i64))> = st.live().into_iter().collect();
+        got.sort();
+        let mut want: Vec<(String, (u64, i64))> = scan::stat_walk(&st.cfg, &root).into_iter().map(|(p, s, m)| (p, (s, m))).collect();
+        want.sort();
+        assert_eq!(got, want);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

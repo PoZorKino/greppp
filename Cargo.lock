@@ -318,6 +318,7 @@ dependencies = [
  "rayon",
  "regex-syntax",
  "termcolor",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
