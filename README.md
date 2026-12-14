@@ -27,6 +27,13 @@ indexes live in `~/.cache/gpp` (`%LOCALAPPDATA%\gpp` on windows, or `$GPP_INDEX_
 cargo install --git https://github.com/PoZorKino/greppp
 ```
 
+arch linux, until it's on the aur:
+
+```
+git clone https://github.com/PoZorKino/greppp && cd greppp/contrib/aur && makepkg -si
+systemctl --user enable --now gpp-daemon
+```
+
 keep indexes live in the background (linux, systemd, cargo install):
 
 ```
