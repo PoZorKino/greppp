@@ -121,7 +121,7 @@ fn index_cmd(a: IndexArgs) -> anyhow::Result<i32> {
         let st = Store::open_root(&root)?;
         let mut st = st;
         let d = st.reconcile()?;
-        eprintln!("refreshed {}: +{} ~{} -{} in {:.2}s", root.display(), d.added, d.changed, d.removed, d.secs);
+        eprintln!("refreshed {}: +{} ~{} -{} in {:.2}s via {}", root.display(), d.added, d.changed, d.removed, d.secs, d.via);
         return Ok(0);
     }
     let cfg = Config { root: root.clone(), hidden: a.hidden, no_ignore: a.no_ignore, max_filesize: a.max_filesize_mb << 20 };
@@ -130,12 +130,13 @@ fn index_cmd(a: IndexArgs) -> anyhow::Result<i32> {
             if st.cfg == cfg {
                 let d = st.reconcile()?;
                 eprintln!(
-                    "refreshed {}: +{} ~{} -{} in {:.2}s ({} segs)",
+                    "refreshed {}: +{} ~{} -{} in {:.2}s via {} ({} segs)",
                     root.display(),
                     d.added,
                     d.changed,
                     d.removed,
                     d.secs,
+                    d.via,
                     st.segs.len()
                 );
                 return Ok(0);

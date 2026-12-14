@@ -160,6 +160,7 @@ pub fn all() -> Vec<PathBuf> {
 }
 
 pub struct Delta {
+    pub via: &'static str,
     pub added: usize,
     pub changed: usize,
     pub removed: usize,
@@ -581,7 +582,7 @@ impl Store {
             }
             self.commit(&mut b)?;
         }
-        Ok(Delta { added, changed, removed, secs: start.elapsed().as_secs_f64() })
+        Ok(Delta { via: "usn journal", added, changed, removed, secs: start.elapsed().as_secs_f64() })
     }
 
     fn full_reconcile(&mut self) -> Result<Delta> {
@@ -617,7 +618,7 @@ impl Store {
         if !b.docs.is_empty() {
             self.commit(&mut b)?;
         }
-        Ok(Delta { added, changed, removed, secs: start.elapsed().as_secs_f64() })
+        Ok(Delta { via: "full scan", added, changed, removed, secs: start.elapsed().as_secs_f64() })
     }
 }
 

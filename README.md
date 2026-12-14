@@ -144,10 +144,21 @@ csearch and qgrep find 2 extra lines on `\bEXPORT_SYMBOL_GPL\b` and slightly dif
 
 daemon, 14k file tree: single edit visible in 140 ms, 5000 new files in 450 ms, `rm -rf` of them in 75 ms.
 
-## not yet
+## known limitations
 
-- sparse n-grams for better plans on regexes like `\w+Foo`
+- without `gpp daemon` running, the content index can be stale. searches warn when it's over a minute old, `--fresh` rescans first (~0.2 s per 40k files)
+- patterns with no 3-character literal (`a.*b`, `\w+`, `-v`) can't use the index and read every file, so they run at rg speed
+- files with a NUL byte in the first 8 KB are treated as binary and skipped, like rg's default. there's no `-a` / `--binary` yet
+- not supported yet: `-e` / `-f` (several patterns), `--sort`, `--pre`, encodings other than UTF-8 / ASCII, a config file. with `--heading`, file order changes between runs, like rg
+- indexing uses ~600 MB of RAM at most by default, `--mem-mb` lowers it
+- the index lives in `~/.cache/gpp` and takes about 10% of the text size
+- the daemon uses inotify on linux: one watch per folder, default limit `fs.inotify.max_user_watches` (often 524288)
+- `gpp fsmonitor` cuts git's per-file checks, but git still walks its own untracked cache, so on linux expect ~3x on huge repos, not 10x. `-uno` gets more
+- `gpp replace` turns `\n` in the replacement into a newline, `rg -r` keeps it literal
+- the binary is called `gpp`, which clashes with the unrelated `gpp` preprocessor package on some distros
+- windows: USN journal support is new, covered by CI on github's windows runners, few real-world reports yet. macOS builds and passes tests but has had little real use
+- sparse n-grams (better plans for regexes like `\w+Foo`) aren't done
 
 ## license
 
-AGPL-3.0, see `LICENSE`.
+MIT, see `LICENSE`. versions up to 0.4.0 were published under AGPL-3.0.
