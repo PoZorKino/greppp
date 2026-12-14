@@ -28,6 +28,7 @@ jobs:
         run: |
           sudo apt-get install -y ripgrep
           sh tests/regress.sh </dev/null
+          python3 tests/fuzz.py
       - if: runner.os == 'Windows'
         shell: pwsh
         run: ./tests/usn-smoke.ps1

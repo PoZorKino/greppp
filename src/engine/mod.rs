@@ -43,6 +43,7 @@ pub struct Flags {
 }
 
 pub struct Regex {
+    pub multiline: bool,
     pub(crate) prog: exec::Prog,
     pub groups: usize,
     names: HashMap<String, usize>,
@@ -85,6 +86,27 @@ impl LitScan<'_> {
             }
         }
         best
+    }
+}
+
+pub fn can_match_newline(n: &Node) -> bool {
+    match n {
+        Node::Lit { c, .. } => *c == '\n',
+        Node::Class(r) => class::contains(r, 10),
+        Node::Any { nl } => *nl,
+        Node::Group { node, .. } | Node::Repeat { node, .. } => can_match_newline(node),
+        Node::Concat(v) | Node::Alt(v) => v.iter().any(can_match_newline),
+        Node::Backref { .. } => true,
+        _ => false,
+    }
+}
+
+fn has_newline_lit(n: &Node) -> bool {
+    match n {
+        Node::Lit { c, .. } => *c == '\n',
+        Node::Group { node, .. } | Node::Repeat { node, .. } | Node::Around { node, .. } => has_newline_lit(node),
+        Node::Concat(v) | Node::Alt(v) => v.iter().any(has_newline_lit),
+        _ => false,
     }
 }
 
@@ -170,6 +192,9 @@ impl Regex {
             check_backrefs(&parsed.node, parsed.groups)?;
         }
         let user = parsed.node;
+        if !f.multiline && has_newline_lit(&user) {
+            return Err("the literal \"\\n\" is not allowed in a regex, use -U to match across lines".into());
+        }
         let node = if f.word {
             Node::Concat(vec![
                 Node::Look(Look::NotPrevWord),
@@ -180,8 +205,9 @@ impl Regex {
             user.clone()
         };
         let literal = required(&node).filter(|l| l.iter().all(|x| !x.bytes.is_empty()));
-        let prog = exec::compile(&node, parsed.groups, !f.multiline)?;
-        Ok(Regex { prog, groups: parsed.groups, names: parsed.names, ast: user, literal })
+        let multiline = f.multiline && can_match_newline(&user);
+        let prog = exec::compile(&node, parsed.groups, !multiline)?;
+        Ok(Regex { multiline, prog, groups: parsed.groups, names: parsed.names, ast: user, literal })
     }
 
     pub fn group_index(&self, name: &str) -> Option<usize> {

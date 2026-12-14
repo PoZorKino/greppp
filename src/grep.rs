@@ -132,17 +132,23 @@ fn matched_lines(o: &Opts, re: &Regex, d: &[u8]) -> Vec<Hit> {
     if o.multiline {
         let limit = if o.invert { u64::MAX } else { limit };
         let mut pos = 0;
+        let mut prev_e = usize::MAX;
+        let mut nmatch = 0u64;
         while pos <= d.len() {
             let Some((s, e)) = re.find_at(d, pos) else { break };
+            if s == d.len() && (s == e || d.is_empty() || d[d.len() - 1] == b'\n') {
+                break;
+            }
             let ls = line_start(d, s);
             let last = if e > s { e - 1 } else { s };
             let le = line_end(d, last.min(d.len()));
             match out.last_mut() {
-                Some(Hit { end, .. }) if ls <= *end => *end = (*end).max(le),
+                Some(Hit { end, .. }) if ls <= *end + 1 || s == prev_e => *end = (*end).max(le),
                 _ => out.push(Hit { start: ls, end: le }),
             }
-            if out.len() as u64 > limit {
-                out.pop();
+            prev_e = e;
+            nmatch += 1;
+            if nmatch >= limit {
                 break;
             }
             pos = if e > s { e } else { next_char(d, e) };
@@ -279,7 +285,7 @@ impl Printer<'_> {
         }
     }
 
-    fn spans(&self, line: &[u8]) -> Vec<(usize, usize, Vec<Option<usize>>)> {
+    fn spans(&self, line: &[u8], eof: bool) -> Vec<(usize, usize, Vec<Option<usize>>)> {
         let mut v = Vec::new();
         if self.o.invert {
             return v;
@@ -295,6 +301,9 @@ impl Printer<'_> {
                 break;
             }
             let (s, e) = (caps[0].unwrap(), caps[1].unwrap());
+            if s == e && eof && s == line.len() && !line.is_empty() {
+                break;
+            }
             if s == e && last_end == Some(s) {
                 pos = s + 1;
                 continue;
@@ -323,15 +332,78 @@ impl Printer<'_> {
         }
     }
 
+    fn piece_bytes(&mut self, hay: &[u8], s: usize, e: usize, caps: &[Option<usize>]) -> Vec<u8> {
+        let save = std::mem::take(&mut self.out);
+        self.piece(hay, s, e, caps);
+        std::mem::replace(&mut self.out, save)
+    }
+
+    fn render_region(&mut self, d: &[u8], start: usize, end: usize) -> Vec<(u64, Vec<u8>)> {
+        let mut rows: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut caps = vec![None; self.re.slots()];
+        let mut text = Vec::new();
+        let mut shown = start;
+        let mut pos = start;
+        let mut last_end: Option<usize> = None;
+        let split = |buf: &[u8], first: u64, rows: &mut Vec<(u64, Vec<u8>)>| {
+            let mut parts: Vec<&[u8]> = buf.split(|&b| b == b'\n').collect();
+            if parts.len() > 1 && parts.last().map(|l| l.is_empty()).unwrap_or(false) {
+                parts.pop();
+            }
+            for (k, l) in parts.into_iter().enumerate() {
+                rows.push((first + k as u64, l.to_vec()));
+            }
+        };
+        while pos <= end {
+            for c in caps.iter_mut() {
+                *c = None;
+            }
+            if !self.re.captures_at_any(&d[..(end + 1).min(d.len())], pos, &mut caps) {
+                break;
+            }
+            let (s, e) = (caps[0].unwrap(), caps[1].unwrap());
+            if s > end || (s == e && s == d.len() && d.last() == Some(&b'\n')) {
+                break;
+            }
+            if s == e && last_end == Some(s) {
+                pos = s + 1;
+                continue;
+            }
+            let piece = self.piece_bytes(d, s, e, &caps);
+            if self.o.only_matching {
+                let first = memchr::memchr_iter(b'\n', &d[start..s]).count() as u64;
+                for (k, part) in piece.split(|&b| b == b'\n').enumerate() {
+                    if !part.is_empty() {
+                        rows.push((first + k as u64, part.to_vec()));
+                    }
+                }
+            } else {
+                text.extend_from_slice(&d[shown..s]);
+                text.extend_from_slice(&piece);
+                shown = e;
+            }
+            last_end = Some(e);
+            pos = if e > s { e } else { e + 1 };
+        }
+        if !self.o.only_matching {
+            if shown < end {
+                text.extend_from_slice(&d[shown..end]);
+            }
+            split(&text, 0, &mut rows);
+        }
+        rows
+    }
+
     fn line(&mut self, d: &[u8], ls: usize, le: usize, lineno: u64, is_match: bool) {
         let line = &d[ls..le];
+        let eof = le == d.len();
         if self.o.json {
             self.json_line(line, ls, lineno, is_match);
             return;
         }
         self.header();
         if is_match && self.o.only_matching && !self.o.invert {
-            for (s, e, caps) in self.spans(line) {
+            for (s, e, caps) in self.spans(line, eof) {
                 self.prefix(lineno, b':');
                 self.piece(line, s, e, &caps);
                 self.out.push(b'\n');
@@ -341,7 +413,7 @@ impl Printer<'_> {
         self.prefix(lineno, if is_match { b':' } else { b'-' });
         if is_match && (self.o.color || self.o.replace.is_some()) && !self.o.invert {
             let mut at = 0;
-            for (s, e, caps) in self.spans(line) {
+            for (s, e, caps) in self.spans(line, eof) {
                 self.out.extend_from_slice(&line[at..s]);
                 self.piece(line, s, e, &caps);
                 at = e;
@@ -367,7 +439,7 @@ impl Printer<'_> {
         json_str(o, &l);
         o.extend_from_slice(format!("}},\"line_number\":{lineno},\"absolute_offset\":{off},\"submatches\":[").as_bytes());
         if is_match {
-            for (k, (s, e, _)) in self.spans(line).into_iter().enumerate() {
+            for (k, (s, e, _)) in self.spans(line, false).into_iter().enumerate() {
                 if k > 0 {
                     o.push(b',');
                 }
@@ -382,6 +454,11 @@ impl Printer<'_> {
 }
 
 pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8>, bool) {
+    if o.multiline && !re.multiline {
+        let mut lo = clone_opts(o);
+        lo.multiline = false;
+        return search(&lo, re, data, path);
+    }
     let d = &data[..binary_cut(o, data)];
     let hits = if o.quiet { matched_lines(&Opts { max_count: Some(1), ..clone_opts(o) }, re, d) } else { matched_lines(o, re, d) };
     let hit = !hits.is_empty();
@@ -403,6 +480,24 @@ pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8
         return (p.out, hit);
     }
     if o.count {
+        let n = if o.multiline && !o.invert {
+            let mut n = 0u64;
+            let mut pos = 0;
+            while pos <= d.len() {
+                let Some((s, e)) = re.find_at(d, pos) else { break };
+                if s == d.len() && (s == e || d.is_empty() || d[d.len() - 1] == b'\n') {
+                    break;
+                }
+                n += 1;
+                if o.max_count.map(|m| n >= m).unwrap_or(false) {
+                    break;
+                }
+                pos = if e > s { e } else { next_char(d, e) };
+            }
+            n
+        } else {
+            hits.len() as u64
+        };
         if let Some(pth) = path {
             if o.color {
                 p.out.extend_from_slice(PATH.as_bytes());
@@ -413,7 +508,7 @@ pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8
             }
             p.out.push(b':');
         }
-        p.out.extend_from_slice(format!("{}\n", hits.len()).as_bytes());
+        p.out.extend_from_slice(format!("{n}\n").as_bytes());
         return (p.out, hit);
     }
     if o.json {
@@ -435,60 +530,6 @@ pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8
         *lineno += memchr::memchr_iter(b'\n', &d[*counted_to..upto]).count() as u64;
         *counted_to = upto;
     };
-    if o.multiline && !o.invert && !o.json && (o.only_matching || o.color || o.replace.is_some()) {
-        let mut lineno = 1u64;
-        let mut counted = 0usize;
-        for (k, h) in hits.iter().enumerate() {
-            if k > 0 && (o.before + o.after) > 0 {
-                p.out.extend_from_slice(b"--\n");
-            }
-            p.header();
-            let region_end = (h.end + 1).min(d.len());
-            let mut pos = h.start;
-            let mut shown = h.start;
-            let mut caps = vec![None; re.slots()];
-            let mut text = Vec::new();
-            loop {
-                for c in caps.iter_mut() {
-                    *c = None;
-                }
-                if pos > region_end || !re.captures_at(&d[..region_end], pos, &mut caps) {
-                    break;
-                }
-                let (s, e) = (caps[0].unwrap(), caps[1].unwrap());
-                if e == s {
-                    pos = next_char(d, e);
-                    continue;
-                }
-                if o.only_matching {
-                    lineno += memchr::memchr_iter(b'\n', &d[counted..s]).count() as u64;
-                    counted = s;
-                    p.prefix(lineno, b':');
-                    p.piece(d, s, e, &caps);
-                    p.out.push(b'\n');
-                } else {
-                    text.extend_from_slice(&d[shown..s]);
-                    let save = std::mem::take(&mut p.out);
-                    p.piece(d, s, e, &caps);
-                    let piece = std::mem::replace(&mut p.out, save);
-                    text.extend_from_slice(&piece);
-                    shown = e;
-                }
-                pos = e;
-            }
-            if !o.only_matching {
-                text.extend_from_slice(&d[shown..h.end.min(d.len())]);
-                lineno += memchr::memchr_iter(b'\n', &d[counted..h.start]).count() as u64;
-                counted = h.start;
-                for (i, l) in text.split(|&b| b == b'\n').enumerate() {
-                    p.prefix(lineno + i as u64, b':');
-                    p.out.extend_from_slice(l);
-                    p.out.push(b'\n');
-                }
-            }
-        }
-        return (p.out, hit);
-    }
     for (k, h) in hits.iter().enumerate() {
         let mut first = h.start;
         for _ in 0..o.before {
@@ -514,15 +555,26 @@ pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8
             at = le + 1;
         }
         let mut at = h.start;
-        loop {
-            let le = line_end(d, at);
-            count(at, &mut lineno, &mut counted_to);
-            p.line(d, at, le, lineno, true);
-            if le >= h.end || le >= d.len() {
-                at = le + 1;
-                break;
+        if o.multiline && !o.invert && !o.json && (o.only_matching || o.color || o.replace.is_some()) {
+            count(h.start, &mut lineno, &mut counted_to);
+            p.header();
+            for (k, text) in p.render_region(d, h.start, h.end) {
+                p.prefix(lineno + k, b':');
+                p.out.extend_from_slice(&text);
+                p.out.push(b'\n');
             }
-            at = le + 1;
+            at = h.end + 1;
+        } else {
+            loop {
+                let le = line_end(d, at);
+                count(at, &mut lineno, &mut counted_to);
+                p.line(d, at, le, lineno, true);
+                if le >= h.end || le >= d.len() {
+                    at = le + 1;
+                    break;
+                }
+                at = le + 1;
+            }
         }
         let next_start = hits.get(k + 1).map(|n| n.start).unwrap_or(usize::MAX);
         let mut n = 0;

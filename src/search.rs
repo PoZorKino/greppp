@@ -227,7 +227,7 @@ pub fn run(mut args: SearchArgs) -> Result<i32> {
     let flags = Flags { ci, word: args.word_regexp, pcre: args.pcre2, multiline: args.multiline };
     let re = match Regex::new(&join(&parts, args.fixed_strings), flags) {
         Ok(r) => r,
-        Err(e) if !args.fixed_strings && !args.pcre2 => match Regex::new(&join(&parts, true), flags) {
+        Err(e) if !args.fixed_strings && !args.pcre2 && !e.contains("not allowed") => match Regex::new(&join(&parts, true), flags) {
             Ok(r) => {
                 eprintln!("gpp: not a valid regex, searching it as plain text (-F)");
                 r

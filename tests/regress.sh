@@ -28,6 +28,13 @@ same "multiline -r" "printf 'x foo\nbar y\n' | $G -U -r Z 'foo\nbar'" "printf 'x
 same "multiline -v -m1" "printf 'foo\nfoo\nb\n' | $G -U -v -m1 foo" "printf 'foo\nfoo\nb\n' | rg -U -v -m1 foo"
 same "multiline -v -q exit" "printf 'foo\nfoo\n' | $G -U -v -q foo; echo \$?" "printf 'foo\nfoo\n' | rg -U -v -q foo; echo \$?"
 
+same "-U replace eating the trailing newline" "printf 'foo\nbar\n' | $G -U -r Z 'foo\n'; echo \$?" "printf 'foo\nbar\n' | rg -U -r Z 'foo\n'; echo \$?"
+same "-U -o -n numbers every line of a match" "printf 'x\nfoo\nbar\nfoo\nbar\n' | $G -U -o -n 'foo\nbar'" "printf 'x\nfoo\nbar\nfoo\nbar\n' | rg -U -o -n 'foo\nbar'"
+same "-U -C1 -r keeps context" "printf 'a\nb\nfoo\nbar\nc\nd\n' | $G -U -C1 -n -r Z 'foo\nbar'" "printf 'a\nb\nfoo\nbar\nc\nd\n' | rg -U -C1 -n -r Z 'foo\nbar'"
+same "-U -n -r with captures across lines" "printf 'foo\nbar\nfoo\nbar\n' | $G -U -n -r '<\$0>' 'o\nb'" "printf 'foo\nbar\nfoo\nbar\n' | rg -U -n -r '<\$0>' 'o\nb'"
+same "-U -C2 between two matches" "printf '1\n2\nx\ny\n3\n4\n5\nx\ny\n' | $G -U -C2 -n 'x\ny'" "printf '1\n2\nx\ny\n3\n4\n5\nx\ny\n' | rg -U -C2 -n 'x\ny'"
+same "-U -o -r across lines" "printf 'foo\nbar\n' | $G -U -o -n -r Q 'oo\nba'" "printf 'foo\nbar\n' | rg -U -o -n -r Q 'oo\nba'"
+
 echo hidden_word > t/.secret
 same "explicit hidden file before index" "$G -c hidden_word t/.secret" "echo 1"
 $G index --full t >/dev/null 2>&1

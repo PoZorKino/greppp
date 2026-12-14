@@ -239,10 +239,7 @@ impl P<'_> {
         self.pos += 1;
         Ok(Some(match c {
             '(' => return self.group(fl, depth),
-            '[' => {
-                let r = self.class_body(fl)?;
-                self.cls(r, fl)
-            }
+            '[' => Node::Class(self.class_body(fl)?),
             '.' => Node::Any { nl: fl.s },
             '^' => Node::Look(if fl.m { Look::StartLine } else { Look::StartText }),
             '$' => Node::Look(if fl.m { Look::EndLine } else { Look::EndText }),
@@ -462,18 +459,20 @@ impl P<'_> {
         self.pos += 1;
         Ok(match c {
             'd' => self.cls(if fl.u { class::digit() } else { class::ascii_class("digit").unwrap() }, fl),
-            'D' => self.cls(class::complement(&if fl.u { class::digit() } else { class::ascii_class("digit").unwrap() }), fl),
+            'D' => Node::Class(class::complement(&if fl.u { class::digit() } else { class::ascii_class("digit").unwrap() })),
             'w' => self.cls(if fl.u { class::word().clone() } else { class::ascii_class("word").unwrap() }, fl),
-            'W' => self.cls(class::complement(&if fl.u { class::word().clone() } else { class::ascii_class("word").unwrap() }), fl),
+            'W' => Node::Class(class::complement(&if fl.u { class::word().clone() } else { class::ascii_class("word").unwrap() })),
             's' => self.cls(class::space(), fl),
-            'S' => self.cls(class::complement(&class::space()), fl),
+            'S' => Node::Class(class::complement(&class::space())),
             'p' => {
                 let r = self.uclass(false)?;
                 self.cls(r, fl)
             }
             'P' => {
-                let r = self.uclass(true)?;
-                self.cls(r, fl)
+                let name_pos = self.pos;
+                let pos_r = self.uclass(false)?;
+                let _ = name_pos;
+                Node::Class(class::complement(&if fl.i { class::case_fold(&pos_r) } else { pos_r }))
             }
             'b' => {
                 if self.peek() == Some('{') {
@@ -532,10 +531,11 @@ impl P<'_> {
                 if !first && self.c[self.pos..].starts_with(&chars) {
                     self.pos += 2;
                     let rhs = self.class_rest(fl)?;
+                    let (a, b) = if fl.i { (class::case_fold(&set), class::case_fold(&rhs)) } else { (set.clone(), rhs) };
                     set = match kind {
-                        0 => class::intersect(&set, &rhs),
-                        1 => class::difference(&set, &rhs),
-                        _ => class::sym_diff(&set, &rhs),
+                        0 => class::intersect(&a, &b),
+                        1 => class::difference(&a, &b),
+                        _ => class::sym_diff(&a, &b),
                     };
                     return Ok(if neg { class::complement(&set) } else { set });
                 }
@@ -544,7 +544,7 @@ impl P<'_> {
             let item = self.class_item(fl)?;
             set.extend(item);
         }
-        let set = class::norm(set);
+        let set = if fl.i { class::case_fold(&set) } else { class::norm(set) };
         Ok(if neg { class::complement(&set) } else { set })
     }
 

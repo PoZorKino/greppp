@@ -156,6 +156,7 @@ daemon, 14k file tree: single edit visible in 140 ms, 5000 new files in 450 ms, 
 - windows: the USN journal path runs in CI on github's windows runners, still few real-world reports. macOS builds and passes tests but has had little real use
 - giant generated files (like the 5-16 MB AMD register headers in linux) contain almost every 3-letter combination, so they're candidates for most queries. sparse n-grams would fix that and aren't done yet
 - the regex engine is a backtracker: full scans with no literal to look for (`-v`, `[0-9]{10}`) run about 1-2x rg's time instead of faster. indexed searches don't notice
+- patterns that only ever match an empty string (`^`, `$`, `^$`) combined with `-U -o`, `-U -C` or an unterminated last line print slightly differently from rg, whose own output there isn't consistent (`rg -U -c '$'` and `rg -c '$'` disagree). `tests/fuzz.py` diffs 4750 other pattern/flag/input combinations against rg and finds no difference
 - unicode: `\w`, `\d`, `\p{L}`-style general categories and case folding come from Unicode 16 tables. script classes like `\p{Greek}` aren't supported. `-P` supports lookarounds and backreferences, not the rest of PCRE (no recursion, no atomic groups beyond `(?>...)` as a plain group)
 
 ## license

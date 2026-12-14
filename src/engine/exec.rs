@@ -138,19 +138,11 @@ impl C {
                 }
                 match max {
                     None => {
-                        if *min == 0 {
-                            let split = self.push(Inst::Split(0, 0))?;
-                            self.emit(node)?;
-                            self.push(Inst::Jmp(split))?;
-                            let end = self.insts.len();
-                            self.insts[split] = if *greedy { Inst::Split(split + 1, end) } else { Inst::Split(end, split + 1) };
-                        } else {
-                            let body = self.insts.len();
-                            self.emit(node)?;
-                            let split = self.push(Inst::Split(0, 0))?;
-                            let end = self.insts.len();
-                            self.insts[split] = if *greedy { Inst::Split(body, end) } else { Inst::Split(end, body) };
-                        }
+                        let split = self.push(Inst::Split(0, 0))?;
+                        self.emit(node)?;
+                        self.push(Inst::Jmp(split))?;
+                        let end = self.insts.len();
+                        self.insts[split] = if *greedy { Inst::Split(split + 1, end) } else { Inst::Split(end, split + 1) };
                     }
                     Some(m) => {
                         let mut splits = Vec::new();
