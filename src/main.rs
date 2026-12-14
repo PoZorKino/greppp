@@ -163,7 +163,7 @@ fn list_cmd() -> anyhow::Result<i32> {
     for dir in store::all() {
         match Store::open(&dir) {
             Ok(st) => {
-                let nested = roots.iter().any(|(r, _)| r != &st.cfg.root && st.cfg.root.starts_with(r));
+                let outer = roots.iter().find(|(r, _)| r != &st.cfg.root && st.cfg.root.starts_with(r)).map(|(r, _)| r.clone());
                 println!(
                     "{}\t{} files\t{:.0} MB\t{} segs\tdaemon {}{}",
                     st.cfg.root.display(),
@@ -171,7 +171,10 @@ fn list_cmd() -> anyhow::Result<i32> {
                     store::dir_size(&dir) as f64 / 1048576.0,
                     st.segs.len(),
                     if st.daemon_running() { "yes" } else { "no" },
-                    if nested { "\tnested, never used (gpp forget it)" } else { "" }
+                    match &outer {
+                        Some(o) => format!("\tduplicate, already inside {} (gpp forget it)", o.display()),
+                        None => String::new(),
+                    }
                 )
             }
             Err(e) => println!("{}\tbroken: {e:#}", dir.display()),
