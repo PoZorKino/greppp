@@ -1,10 +1,12 @@
 mod daemon;
+mod names;
 mod plan;
 mod replace;
 mod scan;
 mod search;
 mod seg;
 mod store;
+mod tools;
 #[cfg(windows)]
 mod usn;
 
@@ -18,7 +20,7 @@ use store::{Config, Store};
     name = "gpp",
     version,
     about = "grep++: grep with an index",
-    after_help = "commands:\n  gpp index <dir>      build or refresh the index for a folder\n  gpp daemon [dir...]  keep indexes live while files change\n  gpp list             show indexed folders\n  gpp forget [dir]     delete the index covering a folder (--all for every one)\n  gpp replace <pattern> <replacement> [path...]  rewrite matches in place"
+    after_help = "commands:\n  gpp index <dir>      build or refresh the index for a folder\n  gpp daemon [dir...]  keep indexes live while files change\n  gpp list             show indexed folders\n  gpp forget [dir]     delete the index covering a folder (--all for every one)\n  gpp replace <pattern> <replacement> [path...]  rewrite matches in place\n  gpp find <words...>  find files by name (Everything-style)\n  gpp du [dir]         folder sizes without walking the disk\n  gpp fsmonitor --install  make git status use the daemon"
 )]
 pub struct SearchArgs {
     #[arg(required_unless_present = "files")]
@@ -161,6 +163,17 @@ fn index_cmd(a: IndexArgs) -> anyhow::Result<i32> {
 }
 
 fn list_cmd() -> anyhow::Result<i32> {
+    for r in names::all_roots() {
+        if let Ok(n) = names::Names::open(&r) {
+            println!(
+                "{}\t{} names\t{:.0} MB\tnames index\tdaemon {}",
+                r.display(),
+                n.len(),
+                store::dir_size(&names::names_dir(&r)) as f64 / 1048576.0,
+                if names::daemon_watching(&r) { "yes" } else { "no" }
+            );
+        }
+    }
     let roots = store::roots();
     for dir in store::all() {
         match Store::open(&dir) {
@@ -233,6 +246,9 @@ fn main() {
         "list" => list_cmd(),
         "forget" => forget_cmd(sub("gpp forget", &args)),
         "replace" => replace::run(sub("gpp replace", &args)),
+        "find" => tools::find(sub("gpp find", &args)),
+        "du" => tools::du(sub("gpp du", &args)),
+        "fsmonitor" => tools::fsmonitor(sub("gpp fsmonitor", &args)),
         _ => search::run(SearchArgs::parse_from(args)),
     };
     match result {

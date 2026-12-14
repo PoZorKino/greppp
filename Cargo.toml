@@ -27,6 +27,9 @@ memmap2 = "0.9"
 rayon = "1"
 regex-syntax = "0.8"
 termcolor = "1"
+memchr = "2"
+regex = "1"
+globset = "0.4"
 grep-pcre2 = { version = "0.1", optional = true }
 notify = "8"
 

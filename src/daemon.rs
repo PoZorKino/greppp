@@ -1,5 +1,6 @@
 use crate::scan::{self, mtime_of, rel_string, walk_builder};
 use crate::seg::{Builder, Doc, DELETED};
+use crate::names;
 use crate::store::{self, cache_dir, Config, Store};
 use anyhow::{bail, Result};
 use notify::event::{AccessKind, AccessMode, ModifyKind};
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 
 const SETTLE: Duration = Duration::from_millis(100);
 const MAX_BATCH: Duration = Duration::from_secs(1);
+const RESCAN_ROOTS: Duration = Duration::from_secs(5);
 
 pub(crate) struct Filter {
     cfg: Config,
@@ -195,12 +197,62 @@ fn is_created(kind: &EventKind) -> bool {
     matches!(kind, EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_)) | EventKind::Any | EventKind::Other)
 }
 
+fn add_content(sd: &Path, watcher: &mut notify::RecommendedWatcher, roots: &mut Vec<Root>) {
+    let Ok(store) = Store::open(sd) else { return };
+    if roots.iter().any(|r| r.store.cfg.root == store.cfg.root) {
+        return;
+    }
+    let Some(lock) = store.daemon_lock() else {
+        eprintln!("skip {}: another daemon is watching it", store.cfg.root.display());
+        return;
+    };
+    if let Err(e) = watcher.watch(&store.cfg.root, RecursiveMode::Recursive) {
+        eprintln!("skip {}: {e}", store.cfg.root.display());
+        return;
+    }
+    let filter = Filter::new(store.cfg.clone());
+    let mut r = Root { store, live: HashMap::new(), filter, _lock: lock };
+    if let Err(e) = r.reconcile() {
+        eprintln!("gpp: {e:#}");
+    }
+    roots.push(r);
+}
+
+fn add_names(root: &Path, watcher: &mut notify::RecommendedWatcher, loggers: &mut Vec<names::Logger>) {
+    if loggers.iter().any(|l| l.root == root) {
+        return;
+    }
+    let t = Instant::now();
+    match names::Logger::start(root) {
+        Ok(Some(l)) => {
+            if let Err(e) = watcher.watch(root, RecursiveMode::Recursive) {
+                eprintln!("skip names {}: {e}", root.display());
+                return;
+            }
+            eprintln!("[{}] names live ({:.0} ms)", root.display(), t.elapsed().as_secs_f64() * 1000.0);
+            loggers.push(l);
+        }
+        Ok(None) => eprintln!("skip names {}: another daemon is watching it", root.display()),
+        Err(e) => eprintln!("skip names {}: {e:#}", root.display()),
+    }
+}
+
+fn is_cookie(e: &notify::Result<Event>) -> bool {
+    match e {
+        Ok(ev) => ev.paths.iter().any(|p| {
+            p.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with("gpp-fsmonitor-cookie")).unwrap_or(false)
+        }),
+        Err(_) => false,
+    }
+}
+
 pub fn run(dirs: Vec<PathBuf>) -> Result<i32> {
     let mut store_dirs = Vec::new();
+    let pinned = !dirs.is_empty();
     if dirs.is_empty() {
         store_dirs = store::all();
-        if store_dirs.is_empty() {
-            bail!("nothing indexed yet. run: gpp index <dir>");
+        if store_dirs.is_empty() && names::all_roots().is_empty() {
+            bail!("nothing indexed yet. run: gpp index <dir>, or gpp find in a folder");
         }
     } else {
         for d in dirs {
@@ -219,35 +271,45 @@ pub fn run(dirs: Vec<PathBuf>) -> Result<i32> {
         let _ = tx.send(res);
     })?;
 
-    let mut roots = Vec::new();
-    for sd in store_dirs {
-        let store = Store::open(&sd)?;
-        let Some(lock) = store.daemon_lock() else {
-            eprintln!("skip {}: another daemon is watching it", store.cfg.root.display());
-            continue;
-        };
-        if let Err(e) = watcher.watch(&store.cfg.root, RecursiveMode::Recursive) {
-            eprintln!("skip {}: {e}", store.cfg.root.display());
-            continue;
-        }
-        let filter = Filter::new(store.cfg.clone());
-        let mut r = Root { store, live: HashMap::new(), filter, _lock: lock };
-        r.reconcile()?;
-        roots.push(r);
+    let mut roots: Vec<Root> = Vec::new();
+    let mut loggers: Vec<names::Logger> = Vec::new();
+    for sd in &store_dirs {
+        add_content(sd, &mut watcher, &mut roots);
     }
-    if roots.is_empty() {
+    if !pinned {
+        for r in names::all_roots() {
+            add_names(&r, &mut watcher, &mut loggers);
+        }
+    }
+    if roots.is_empty() && loggers.is_empty() {
         bail!("nothing to watch");
     }
-    eprintln!("gpp daemon: watching {} root(s)", roots.len());
+    eprintln!("gpp daemon: watching {} content root(s), {} names root(s)", roots.len(), loggers.len());
 
-    while let Ok(first) = rx.recv() {
+    let mut last_scan = Instant::now();
+    loop {
+        if !pinned && last_scan.elapsed() > RESCAN_ROOTS {
+            last_scan = Instant::now();
+            for sd in store::all() {
+                add_content(&sd, &mut watcher, &mut roots);
+            }
+            for r in names::all_roots() {
+                add_names(&r, &mut watcher, &mut loggers);
+            }
+        }
+        let first = match rx.recv_timeout(RESCAN_ROOTS) {
+            Ok(e) => e,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
         if !relevant(&first) {
             continue;
         }
         let started = Instant::now();
         let mut last = started;
+        let mut urgent = is_cookie(&first);
         let mut events = vec![first];
-        loop {
+        while !urgent {
             let wait = SETTLE.saturating_sub(last.elapsed());
             if wait.is_zero() || started.elapsed() > MAX_BATCH {
                 break;
@@ -256,11 +318,17 @@ pub fn run(dirs: Vec<PathBuf>) -> Result<i32> {
                 Ok(e) => {
                     if relevant(&e) {
                         last = Instant::now();
+                        urgent = is_cookie(&e);
                         events.push(e);
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => break,
                 Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        while let Ok(e) = rx.try_recv() {
+            if relevant(&e) {
+                events.push(e);
             }
         }
         let mut paths: BTreeMap<PathBuf, bool> = BTreeMap::new();
@@ -280,6 +348,13 @@ pub fn run(dirs: Vec<PathBuf>) -> Result<i32> {
                         *paths.entry(p).or_insert(false) |= c;
                     }
                 }
+            }
+        }
+        let list: Vec<(PathBuf, bool)> = paths.iter().map(|(p, c)| (p.clone(), *c)).collect();
+        for l in loggers.iter_mut() {
+            let r = if rescan { l.rebuild() } else { l.record(&list).map(|_| ()) };
+            if let Err(e) = r {
+                eprintln!("gpp: names {}: {e:#}", l.root.display());
             }
         }
         for r in roots.iter_mut() {

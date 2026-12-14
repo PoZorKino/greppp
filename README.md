@@ -23,6 +23,26 @@ without a daemon, `--fresh` does a quick stat scan first (~0.2 s on 40k files) s
 
 indexes live in `~/.cache/gpp` (`%LOCALAPPDATA%\gpp` on windows, or `$GPP_INDEX_DIR`). searching any folder inside an indexed one just works.
 
+## find, du, git status
+
+the same daemon also keeps a names index: every file and folder (hidden and gitignored ones too) with size, disk usage and date. three commands read it:
+
+- `gpp find <words>` finds files by name, Everything-style. words are ANDed, lowercase matches any case. `-E` searches the whole index instead of the current folder, `-t f|d|l`, `-x mp4,mkv`, `--size +1G`, `--changed 2h`, `-g GLOB`, `-p` full path, `--regex`, `-s size|time|name`, `-l` long, `-n NUM`
+- `gpp du [dir]` folder sizes without walking the disk, same numbers as `du` (hard links counted once), `-d` depth, `--apparent`, `-n` top
+- `gpp fsmonitor --install` inside a git repo makes `git status` ask the daemon what changed instead of checking every file
+
+without a running daemon the names index is rebuilt when it's older than 30 s (a whole home folder takes under a second), with the daemon it's always live.
+
+| home folder, 1.16M entries | classic | gpp |
+|---|---|---|
+| find `config` (7630 hits) | `find` 624 ms, `fd` 150 ms | 16 ms |
+| mp4 over 100 MB | `find` 935 ms | 9 ms |
+| `du` of the whole home | 1925 ms | 28 ms |
+| names index build | | 0.72 s, 126 MB |
+| new file / moved folder / `rm -rf` visible | | ~100-130 ms |
+
+`git status` in chromium (525k tracked files): 1070 ms plain, 420 ms with untracked cache, 314 ms with gpp fsmonitor. with `-uno` it's 131 ms vs 77 ms. the rest is git walking its own untracked cache. `tests/names.sh` checks find and du against `find`/`du`, `tests/fsmonitor.sh` checks git status output against plain git.
+
 ## install
 
 ```
@@ -126,7 +146,6 @@ daemon, 14k file tree: single edit visible in 140 ms, 5000 new files in 450 ms, 
 
 ## not yet
 
-- whole-drive mode
 - sparse n-grams for better plans on regexes like `\w+Foo`
 
 ## license

@@ -1,0 +1,556 @@
+use crate::store::cache_dir;
+use anyhow::{bail, Context, Result};
+use ignore::{WalkBuilder, WalkState};
+use memmap2::Mmap;
+use rayon::prelude::*;
+use std::collections::HashMap;
+use std::fs::{File, Metadata};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const MAGIC: &[u8; 8] = b"GPPNAME2";
+const HEADER: usize = 32;
+const CHUNK: usize = 16384;
+const FIXED: usize = 35;
+pub const FILE: u8 = 0;
+pub const DIR: u8 = 1;
+pub const LINK: u8 = 2;
+const UPSERT: u8 = 1;
+const REMOVE: u8 = 2;
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub kind: u8,
+    pub ino: u64,
+    pub size: u64,
+    pub alloc: u64,
+    pub mtime: i64,
+    pub path: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+pub struct EntryRef<'a> {
+    pub kind: u8,
+    pub ino: u64,
+    pub size: u64,
+    pub alloc: u64,
+    pub mtime: i64,
+    pub path: &'a [u8],
+}
+
+impl EntryRef<'_> {
+    pub fn name(&self) -> &[u8] {
+        match memchr::memrchr(b'/', self.path) {
+            Some(i) => &self.path[i + 1..],
+            None => self.path,
+        }
+    }
+}
+
+impl Entry {
+    fn as_ref(&self) -> EntryRef<'_> {
+        EntryRef { kind: self.kind, ino: self.ino, size: self.size, alloc: self.alloc, mtime: self.mtime, path: &self.path }
+    }
+}
+
+fn fnv(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+pub fn names_home() -> PathBuf {
+    cache_dir().join("names")
+}
+
+pub fn names_dir(root: &Path) -> PathBuf {
+    names_home().join(format!("{:016x}", fnv(&root.to_string_lossy())))
+}
+
+pub fn find_root(target: &Path) -> Option<PathBuf> {
+    target.ancestors().find(|p| names_dir(p).join("base").is_file()).map(Path::to_path_buf)
+}
+
+pub fn all_roots() -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(names_home()) else { return Vec::new() };
+    let mut v: Vec<PathBuf> = rd
+        .flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path().join("root")).ok())
+        .map(|s| PathBuf::from(s.trim_end_matches('\n')))
+        .collect();
+    v.sort();
+    v
+}
+
+pub fn mtime_of(m: &Metadata) -> i64 {
+    m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+#[cfg(unix)]
+fn alloc_of(m: &Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    m.blocks() * 512
+}
+
+#[cfg(not(unix))]
+fn alloc_of(m: &Metadata) -> u64 {
+    m.len()
+}
+
+#[cfg(unix)]
+fn ino_of(m: &Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    if m.nlink() > 1 && !m.is_dir() {
+        m.ino()
+    } else {
+        0
+    }
+}
+
+#[cfg(not(unix))]
+fn ino_of(_: &Metadata) -> u64 {
+    0
+}
+
+fn kind_of(m: &Metadata) -> u8 {
+    let t = m.file_type();
+    if t.is_dir() {
+        DIR
+    } else if t.is_symlink() {
+        LINK
+    } else {
+        FILE
+    }
+}
+
+pub fn entry_from(rel: Vec<u8>, m: &Metadata) -> Entry {
+    Entry { kind: kind_of(m), ino: ino_of(m), size: m.len(), alloc: alloc_of(m), mtime: mtime_of(m), path: rel }
+}
+
+fn rel_bytes(root: &Path, p: &Path) -> Vec<u8> {
+    let rel = p.strip_prefix(root).unwrap_or(p);
+    let s = rel.to_string_lossy();
+    if std::path::MAIN_SEPARATOR == '\\' {
+        s.replace('\\', "/").into_bytes()
+    } else {
+        s.into_owned().into_bytes()
+    }
+}
+
+fn put(out: &mut Vec<u8>, e: &Entry) {
+    out.push(e.kind);
+    out.extend_from_slice(&e.ino.to_le_bytes());
+    out.extend_from_slice(&e.size.to_le_bytes());
+    out.extend_from_slice(&e.alloc.to_le_bytes());
+    out.extend_from_slice(&e.mtime.to_le_bytes());
+    out.extend_from_slice(&(e.path.len() as u16).to_le_bytes());
+    out.extend_from_slice(&e.path);
+}
+
+fn get(b: &[u8], at: usize) -> Option<(EntryRef<'_>, usize)> {
+    if at + FIXED > b.len() {
+        return None;
+    }
+    let len = u16::from_le_bytes([b[at + 33], b[at + 34]]) as usize;
+    if at + FIXED + len > b.len() {
+        return None;
+    }
+    let e = EntryRef {
+        kind: b[at],
+        ino: u64::from_le_bytes(b[at + 1..at + 9].try_into().unwrap()),
+        size: u64::from_le_bytes(b[at + 9..at + 17].try_into().unwrap()),
+        alloc: u64::from_le_bytes(b[at + 17..at + 25].try_into().unwrap()),
+        mtime: i64::from_le_bytes(b[at + 25..at + 33].try_into().unwrap()),
+        path: &b[at + FIXED..at + FIXED + len],
+    };
+    Some((e, at + FIXED + len))
+}
+
+pub fn walker(root: &Path) -> WalkBuilder {
+    let mut wb = WalkBuilder::new(root);
+    wb.standard_filters(false).follow_links(false).same_file_system(true).threads(crate::scan::threads());
+    let cache = cache_dir();
+    wb.filter_entry(move |e| !e.path().starts_with(&cache));
+    wb
+}
+
+struct Local<'a> {
+    items: Vec<Entry>,
+    out: &'a Mutex<Vec<Entry>>,
+}
+
+impl Drop for Local<'_> {
+    fn drop(&mut self) {
+        if !self.items.is_empty() {
+            self.out.lock().unwrap().append(&mut self.items);
+        }
+    }
+}
+
+pub fn walk_entries(root: &Path, start: &Path) -> Vec<Entry> {
+    let out = Mutex::new(Vec::new());
+    walker(start).build_parallel().run(|| {
+        let mut local = Local { items: Vec::with_capacity(4096), out: &out };
+        let root = root.to_path_buf();
+        Box::new(move |e| {
+            let Ok(e) = e else { return WalkState::Continue };
+            if e.depth() == 0 && e.path() == root {
+                return WalkState::Continue;
+            }
+            if let Ok(m) = e.metadata() {
+                local.items.push(entry_from(rel_bytes(&root, e.path()), &m));
+            }
+            if local.items.len() >= 4096 {
+                local.out.lock().unwrap().append(&mut local.items);
+            }
+            WalkState::Continue
+        })
+    });
+    out.into_inner().unwrap()
+}
+
+fn write_base(dir: &Path, gen: u64, entries: &[EntryRef]) -> Result<()> {
+    let mut chunks = Vec::new();
+    let mut body = Vec::with_capacity(entries.len() * 64);
+    for (i, e) in entries.iter().enumerate() {
+        if i % CHUNK == 0 {
+            chunks.push(body.len() as u64);
+        }
+        body.push(e.kind);
+        body.extend_from_slice(&e.ino.to_le_bytes());
+        body.extend_from_slice(&e.size.to_le_bytes());
+        body.extend_from_slice(&e.alloc.to_le_bytes());
+        body.extend_from_slice(&e.mtime.to_le_bytes());
+        body.extend_from_slice(&(e.path.len() as u16).to_le_bytes());
+        body.extend_from_slice(e.path);
+    }
+    let tmp = dir.join("base.tmp");
+    let mut f = std::io::BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
+    f.write_all(MAGIC)?;
+    f.write_all(&gen.to_le_bytes())?;
+    f.write_all(&(entries.len() as u64).to_le_bytes())?;
+    f.write_all(&(chunks.len() as u64).to_le_bytes())?;
+    let data_off = (HEADER + chunks.len() * 8) as u64;
+    for c in &chunks {
+        f.write_all(&(c + data_off).to_le_bytes())?;
+    }
+    f.write_all(&body)?;
+    f.flush()?;
+    drop(f);
+    std::fs::rename(tmp, dir.join("base"))?;
+    Ok(())
+}
+
+fn write_log_header(dir: &Path, gen: u64) -> Result<()> {
+    let tmp = dir.join("log.tmp");
+    std::fs::write(&tmp, gen.to_le_bytes())?;
+    std::fs::rename(tmp, dir.join("log"))?;
+    Ok(())
+}
+
+pub struct BuildReport {
+    pub entries: usize,
+    pub secs: f64,
+}
+
+pub fn build(root: &Path) -> Result<BuildReport> {
+    let t = Instant::now();
+    if !root.is_dir() {
+        bail!("{} is not a directory", root.display());
+    }
+    let dir = names_dir(root);
+    std::fs::create_dir_all(&dir)?;
+    let lock = File::options().read(true).write(true).create(true).truncate(false).open(dir.join("write.lock"))?;
+    lock.lock()?;
+    let gen = Names::open(root).map(|n| n.gen + 1).unwrap_or(1);
+    let entries = walk_entries(root, root);
+    let refs: Vec<EntryRef> = entries.iter().map(Entry::as_ref).collect();
+    write_base(&dir, gen, &refs)?;
+    write_log_header(&dir, gen)?;
+    std::fs::write(dir.join("root"), format!("{}\n", root.to_string_lossy()))?;
+    Ok(BuildReport { entries: entries.len(), secs: t.elapsed().as_secs_f64() })
+}
+
+pub fn daemon_watching(root: &Path) -> bool {
+    match File::options().read(true).write(true).create(true).truncate(false).open(names_dir(root).join("daemon.lock")) {
+        Ok(f) => f.try_lock().is_err(),
+        Err(_) => false,
+    }
+}
+
+pub fn age(root: &Path) -> Duration {
+    std::fs::metadata(names_dir(root).join("base"))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .unwrap_or(Duration::MAX)
+}
+
+pub struct Names {
+    pub root: PathBuf,
+    pub gen: u64,
+    map: Mmap,
+    count: usize,
+    chunks: Vec<usize>,
+    latest: HashMap<Vec<u8>, (u64, Option<Entry>)>,
+    removed: HashMap<Vec<u8>, u64>,
+    pub log_len: u64,
+}
+
+impl Names {
+    pub fn open(root: &Path) -> Result<Names> {
+        let dir = names_dir(root);
+        let f = File::open(dir.join("base")).with_context(|| format!("no names index for {}", root.display()))?;
+        let map = unsafe { Mmap::map(&f)? };
+        if map.len() < HEADER || &map[..8] != MAGIC {
+            bail!("broken names index for {}", root.display());
+        }
+        let h = |i: usize| u64::from_le_bytes(map[8 + i * 8..16 + i * 8].try_into().unwrap());
+        let (gen, count, nchunks) = (h(0), h(1) as usize, h(2) as usize);
+        let chunks = (0..nchunks)
+            .map(|i| u64::from_le_bytes(map[HEADER + i * 8..HEADER + i * 8 + 8].try_into().unwrap()) as usize)
+            .collect();
+        let mut n = Names {
+            root: root.to_path_buf(),
+            gen,
+            map,
+            count,
+            chunks,
+            latest: HashMap::new(),
+            removed: HashMap::new(),
+            log_len: 8,
+        };
+        n.load_log(&dir)?;
+        Ok(n)
+    }
+
+    fn load_log(&mut self, dir: &Path) -> Result<()> {
+        let mut buf = Vec::new();
+        match File::open(dir.join("log")) {
+            Ok(mut f) => {
+                f.read_to_end(&mut buf)?;
+            }
+            Err(_) => return Ok(()),
+        }
+        if buf.len() < 8 || u64::from_le_bytes(buf[..8].try_into().unwrap()) != self.gen {
+            return Ok(());
+        }
+        let mut at = 8;
+        let mut seq = 1u64;
+        while at < buf.len() {
+            let op = buf[at];
+            let Some((e, next)) = get(&buf, at + 1) else { break };
+            let owned = Entry { kind: e.kind, ino: e.ino, size: e.size, alloc: e.alloc, mtime: e.mtime, path: e.path.to_vec() };
+            if op == REMOVE {
+                self.removed.insert(owned.path.clone(), seq);
+                self.latest.insert(owned.path, (seq, None));
+            } else {
+                self.latest.insert(owned.path.clone(), (seq, Some(owned)));
+            }
+            seq += 1;
+            at = next;
+        }
+        self.log_len = at as u64;
+        Ok(())
+    }
+
+    fn hidden_by_removal(&self, path: &[u8], seq: u64) -> bool {
+        if self.removed.is_empty() {
+            return false;
+        }
+        for i in memchr::memchr_iter(b'/', path) {
+            if let Some(&s) = self.removed.get(&path[..i]) {
+                if s > seq {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn len(&self) -> usize {
+        self.count + self.latest.len()
+    }
+
+    pub fn scan<F>(&self, f: F)
+    where
+        F: Fn(EntryRef) + Sync,
+    {
+        let n = self.chunks.len();
+        (0..n).into_par_iter().for_each(|ci| {
+            let mut at = self.chunks[ci];
+            let left = (self.count - ci * CHUNK).min(CHUNK);
+            for _ in 0..left {
+                let Some((e, next)) = get(&self.map, at) else { break };
+                at = next;
+                if self.latest.contains_key(e.path) || self.hidden_by_removal(e.path, 0) {
+                    continue;
+                }
+                f(e);
+            }
+        });
+        for (seq, e) in self.latest.values() {
+            if let Some(e) = e {
+                if !self.hidden_by_removal(&e.path, *seq) {
+                    f(e.as_ref());
+                }
+            }
+        }
+    }
+
+    pub fn compact(&self) -> Result<()> {
+        let all = Mutex::new(Vec::with_capacity(self.len()));
+        self.scan(|e| {
+            all.lock().unwrap().push(Entry {
+                kind: e.kind,
+                ino: e.ino,
+                size: e.size,
+                alloc: e.alloc,
+                mtime: e.mtime,
+                path: e.path.to_vec(),
+            })
+        });
+        let all = all.into_inner().unwrap();
+        let refs: Vec<EntryRef> = all.iter().map(Entry::as_ref).collect();
+        let dir = names_dir(&self.root);
+        write_base(&dir, self.gen + 1, &refs)?;
+        write_log_header(&dir, self.gen + 1)?;
+        Ok(())
+    }
+}
+
+pub struct Logger {
+    pub root: PathBuf,
+    dir: PathBuf,
+    file: File,
+    base_count: usize,
+    _lock: File,
+}
+
+impl Logger {
+    pub fn start(root: &Path) -> Result<Option<Logger>> {
+        let dir = names_dir(root);
+        let lock = File::options().read(true).write(true).create(true).truncate(false).open(dir.join("daemon.lock"))?;
+        if lock.try_lock().is_err() {
+            return Ok(None);
+        }
+        let r = build(root)?;
+        let file = File::options().append(true).open(dir.join("log"))?;
+        Ok(Some(Logger { root: root.to_path_buf(), dir, file, base_count: r.entries, _lock: lock }))
+    }
+
+    pub fn rebuild(&mut self) -> Result<()> {
+        let r = build(&self.root)?;
+        self.base_count = r.entries;
+        self.file = File::options().append(true).open(self.dir.join("log"))?;
+        Ok(())
+    }
+
+    pub fn record(&mut self, paths: &[(PathBuf, bool)]) -> Result<usize> {
+        let mut buf = Vec::new();
+        let mut n = 0;
+        for (p, created) in paths {
+            if !p.starts_with(&self.root) || p == &self.root || p.starts_with(cache_dir()) {
+                continue;
+            }
+            let rel = rel_bytes(&self.root, p);
+            match std::fs::symlink_metadata(p) {
+                Ok(m) => {
+                    buf.push(UPSERT);
+                    put(&mut buf, &entry_from(rel.clone(), &m));
+                    n += 1;
+                    if *created && m.is_dir() {
+                        let me = rel_bytes(&self.root, p);
+                        for e in walk_entries(&self.root, p) {
+                            if !e.path.is_empty() && e.path != me {
+                                buf.push(UPSERT);
+                                put(&mut buf, &e);
+                                n += 1;
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    buf.push(REMOVE);
+                    put(&mut buf, &Entry { kind: FILE, ino: 0, size: 0, alloc: 0, mtime: 0, path: rel });
+                    n += 1;
+                }
+            }
+        }
+        if !buf.is_empty() {
+            self.file.write_all(&buf)?;
+            self.file.flush()?;
+        }
+        let len = self.file.seek(SeekFrom::End(0))?;
+        if len > 64 << 20 || len as usize > (self.base_count.max(10_000) * 40) {
+            let names = Names::open(&self.root)?;
+            names.compact()?;
+            self.base_count = names.len();
+            self.file = File::options().append(true).open(self.dir.join("log"))?;
+        }
+        Ok(n)
+    }
+}
+
+pub fn changes_since(root: &Path, gen: u64, offset: u64) -> Option<(u64, u64, Vec<Vec<u8>>)> {
+    let dir = names_dir(root);
+    let mut f = File::open(dir.join("log")).ok()?;
+    let mut head = [0u8; 8];
+    f.read_exact(&mut head).ok()?;
+    let cur_gen = u64::from_le_bytes(head);
+    let len = f.seek(SeekFrom::End(0)).ok()?;
+    if cur_gen != gen || offset < 8 || offset > len {
+        return Some((cur_gen, len, vec![b"/".to_vec()]));
+    }
+    f.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = Vec::with_capacity((len - offset) as usize);
+    f.take(len - offset).read_to_end(&mut buf).ok()?;
+    let mut paths = Vec::new();
+    let mut at = 0;
+    let mut end = offset;
+    while at < buf.len() {
+        let Some((e, next)) = get(&buf, at + 1) else { break };
+        let mut p = e.path.to_vec();
+        if e.kind == DIR && buf[at] == UPSERT {
+            p.push(b'/');
+        }
+        paths.push(p);
+        at = next;
+        end = offset + at as u64;
+    }
+    Some((cur_gen, end, paths))
+}
+
+pub fn current(root: &Path) -> Option<(u64, u64)> {
+    let mut f = File::open(names_dir(root).join("log")).ok()?;
+    let mut head = [0u8; 8];
+    f.read_exact(&mut head).ok()?;
+    let len = f.seek(SeekFrom::End(0)).ok()?;
+    Some((u64::from_le_bytes(head), len))
+}
+
+pub fn ensure(target: &Path, fresh: bool, quiet: bool) -> Result<Names> {
+    let root = match find_root(target) {
+        Some(r) => r,
+        None => {
+            let dir = if target.is_dir() { target.to_path_buf() } else { target.parent().unwrap_or(target).to_path_buf() };
+            if !quiet {
+                eprint!("gpp: indexing names under {}... ", dir.display());
+            }
+            let r = build(&dir)?;
+            if !quiet {
+                eprintln!("{} entries in {:.2}s", r.entries, r.secs);
+            }
+            return Names::open(&dir);
+        }
+    };
+    if fresh || (!daemon_watching(&root) && age(&root) > Duration::from_secs(30)) {
+        build(&root)?;
+    }
+    Names::open(&root)
+}
