@@ -15,8 +15,9 @@ gpp -i -w nullptr
 - `gpp replace <pattern> <replacement> [path...]` rewrites matches in place and only opens the files the index says can match. same flags as search (`-i -S -F -w -P -U -g -t -T`), `$1` / `${name}` in the replacement, `--dry-run` shows `- old` / `+ new` without writing. the index is updated right after, so the next search sees the new text
 - a pattern that isn't valid regex (like `-> {`) is searched as plain text
 - `gpp daemon [dir...]` watches every indexed folder (or the ones given) and keeps the index live, edits show up in ~150 ms
-- `gpp list` shows indexed folders and whether a daemon has them
-- search flags work like rg: `-i` `-S` `-F` `-w` `-P` (pcre2) `-U` (multiline) `-v` `-l` `-c` `-o` `-m NUM` `-A/-B/-C NUM` `-g GLOB` `-t/-T TYPE` `-n/-N` `--heading/--no-heading` `--json` `--color`, several paths at once, and `cmd | gpp pattern` reads stdin. plus `--fresh` and `--stats`. `tests/parity.sh` checks them against rg line for line
+- `gpp list` shows indexed folders, their size and whether a daemon has them
+- `gpp forget [dir]` deletes the index covering a folder, `--all` for every one. indexing a folder removes indexes nested inside it, and indexing a folder that's already inside an index refreshes the outer one
+- search flags work like rg: `-i` `-S` `-F` `-w` `-P` (pcre2) `-U` (multiline) `-v` `-l` `-c` `-o` `-m NUM` `-A/-B/-C NUM` `-g GLOB` `-t/-T TYPE` `-n/-N` `--heading/--no-heading` `-q` `-r TEXT` `--files` `--json` `--color`, several paths at once, and `cmd | gpp pattern` reads stdin. plus `--fresh` and `--stats`. `tests/parity.sh` checks them against rg line for line
 
 without a daemon, `--fresh` does a quick stat scan first (~0.2 s on 40k files) so results are never stale.
 

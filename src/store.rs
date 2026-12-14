@@ -113,6 +113,45 @@ pub fn clear_building(root: &Path) {
     let _ = std::fs::remove_file(store_dir(root).join(BUILDING));
 }
 
+pub fn roots() -> Vec<(PathBuf, PathBuf)> {
+    all().into_iter().filter_map(|d| Config::load(&d).ok().map(|c| (c.root, d))).collect()
+}
+
+pub fn ancestor(root: &Path) -> Option<PathBuf> {
+    root.parent().and_then(find)
+}
+
+pub fn dir_size(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum())
+        .unwrap_or(0)
+}
+
+pub fn forget(root: &Path) -> Result<u64> {
+    let dir = store_dir(root);
+    if let Ok(st) = Store::open(&dir) {
+        if st.daemon_running() {
+            bail!("a daemon is watching {}, stop it first", root.display());
+        }
+    }
+    let size = dir_size(&dir);
+    std::fs::remove_dir_all(&dir).with_context(|| format!("can't remove {}", dir.display()))?;
+    Ok(size)
+}
+
+pub fn drop_nested(root: &Path) -> Vec<PathBuf> {
+    let mut gone = Vec::new();
+    for (r, _) in roots() {
+        if r != root && r.starts_with(root) {
+            match forget(&r) {
+                Ok(_) => gone.push(r),
+                Err(e) => eprintln!("gpp: kept nested index {}: {e:#}", r.display()),
+            }
+        }
+    }
+    gone
+}
+
 pub fn all() -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(cache_dir()) else { return Vec::new() };
     let mut v: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.join("MANIFEST").is_file()).collect();

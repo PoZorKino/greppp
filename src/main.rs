@@ -16,7 +16,7 @@ use store::{Config, Store};
     name = "gpp",
     version,
     about = "grep++: grep with an index",
-    after_help = "commands:\n  gpp index <dir>      build or refresh the index for a folder\n  gpp daemon [dir...]  keep indexes live while files change\n  gpp list             show indexed folders\n  gpp replace <pattern> <replacement> [path...]  rewrite matches in place"
+    after_help = "commands:\n  gpp index <dir>      build or refresh the index for a folder\n  gpp daemon [dir...]  keep indexes live while files change\n  gpp list             show indexed folders\n  gpp forget [dir]     delete the index covering a folder (--all for every one)\n  gpp replace <pattern> <replacement> [path...]  rewrite matches in place"
 )]
 pub struct SearchArgs {
     #[arg(required_unless_present = "files")]
@@ -104,7 +104,22 @@ struct DaemonArgs {
 }
 
 fn index_cmd(a: IndexArgs) -> anyhow::Result<i32> {
-    let root = a.dir.canonicalize()?;
+    let mut root = a.dir.canonicalize()?;
+    if let Some(anc) = store::ancestor(&root) {
+        eprintln!(
+            "{} is inside the index for {}, refreshing that one\n(`gpp forget {}` first if you want {} indexed on its own)",
+            root.display(),
+            anc.display(),
+            anc.display(),
+            root.display()
+        );
+        root = anc;
+        let st = Store::open_root(&root)?;
+        let mut st = st;
+        let d = st.reconcile()?;
+        eprintln!("refreshed {}: +{} ~{} -{} in {:.2}s", root.display(), d.added, d.changed, d.removed, d.secs);
+        return Ok(0);
+    }
     let cfg = Config { root: root.clone(), hidden: a.hidden, no_ignore: a.no_ignore, max_filesize: a.max_filesize_mb << 20 };
     if !a.full {
         if let Ok(mut st) = Store::open_root(&root) {
@@ -124,6 +139,7 @@ fn index_cmd(a: IndexArgs) -> anyhow::Result<i32> {
         }
     }
     let (_, r) = Store::build(cfg, a.mem_mb << 20)?;
+    let nested = store::drop_nested(&root);
     eprintln!(
         "indexed {} files ({:.1} MB) in {:.2}s ({} parts), skipped {} binary/large\nindex {:.1} MB ({:.0}% of text), {} trigrams, {} postings\nrun `gpp daemon` to keep it live",
         r.files,
@@ -136,23 +152,67 @@ fn index_cmd(a: IndexArgs) -> anyhow::Result<i32> {
         r.write.trigrams,
         r.write.postings
     );
+    for n in nested {
+        eprintln!("removed nested index {}, it's covered by this one now", n.display());
+    }
     Ok(0)
 }
 
 fn list_cmd() -> anyhow::Result<i32> {
+    let roots = store::roots();
     for dir in store::all() {
         match Store::open(&dir) {
-            Ok(st) => println!(
-                "{}\t{} files\t{} segs\tdaemon {}",
-                st.cfg.root.display(),
-                st.live_files(),
-                st.segs.len(),
-                if st.daemon_running() { "yes" } else { "no" }
-            ),
+            Ok(st) => {
+                let nested = roots.iter().any(|(r, _)| r != &st.cfg.root && st.cfg.root.starts_with(r));
+                println!(
+                    "{}\t{} files\t{:.0} MB\t{} segs\tdaemon {}{}",
+                    st.cfg.root.display(),
+                    st.live_files(),
+                    store::dir_size(&dir) as f64 / 1048576.0,
+                    st.segs.len(),
+                    if st.daemon_running() { "yes" } else { "no" },
+                    if nested { "\tnested, never used (gpp forget it)" } else { "" }
+                )
+            }
             Err(e) => println!("{}\tbroken: {e:#}", dir.display()),
         }
     }
     Ok(0)
+}
+
+#[derive(Parser)]
+#[command(name = "gpp forget", about = "delete the index that covers a folder")]
+struct ForgetArgs {
+    #[arg(default_value = ".")]
+    dir: PathBuf,
+    #[arg(long, help = "delete every index")]
+    all: bool,
+}
+
+fn forget_cmd(a: ForgetArgs) -> anyhow::Result<i32> {
+    let targets: Vec<PathBuf> = if a.all {
+        store::roots().into_iter().map(|(r, _)| r).collect()
+    } else {
+        let dir = a.dir.canonicalize()?;
+        match store::find(&dir) {
+            Some(r) => vec![r],
+            None => {
+                eprintln!("no index covers {}", dir.display());
+                return Ok(1);
+            }
+        }
+    };
+    let mut code = 0;
+    for r in targets {
+        match store::forget(&r) {
+            Ok(size) => eprintln!("forgot {} ({:.0} MB freed)", r.display(), size as f64 / 1048576.0),
+            Err(e) => {
+                eprintln!("gpp: {e:#}");
+                code = 2;
+            }
+        }
+    }
+    Ok(code)
 }
 
 fn sub<T: Parser>(name: &str, args: &[OsString]) -> T {
@@ -166,6 +226,7 @@ fn main() {
         "index" => index_cmd(sub("gpp index", &args)),
         "daemon" => daemon::run(sub::<DaemonArgs>("gpp daemon", &args).dirs),
         "list" => list_cmd(),
+        "forget" => forget_cmd(sub("gpp forget", &args)),
         "replace" => replace::run(sub("gpp replace", &args)),
         _ => search::run(SearchArgs::parse_from(args)),
     };
