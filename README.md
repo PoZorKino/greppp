@@ -47,3 +47,7 @@ daemon, 14k file tree: single edit visible in 140 ms, 5000 new files in 450 ms, 
 - windows USN journal, whole-drive mode
 - memory cap while indexing (peak is ~1.2x the text size today)
 - sparse n-grams for better plans on regexes like `\w+Foo`
+
+## license
+
+AGPL-3.0, see `LICENSE`.
