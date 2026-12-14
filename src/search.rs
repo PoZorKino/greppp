@@ -224,10 +224,10 @@ pub fn run(mut args: SearchArgs) -> Result<i32> {
     }
     let raw = parts.join("\n");
     let ci = args.ignore_case || (args.smart_case && !has_upper(&raw));
-    let flags = Flags { ci, word: args.word_regexp, pcre: args.pcre2, multiline: args.multiline };
+    let flags = Flags { ci, word: args.word_regexp, multiline: args.multiline };
     let re = match Regex::new(&join(&parts, args.fixed_strings), flags) {
         Ok(r) => r,
-        Err(e) if !args.fixed_strings && !args.pcre2 && !e.contains("not allowed") => match Regex::new(&join(&parts, true), flags) {
+        Err(e) if !args.fixed_strings && !e.contains("not allowed") => match Regex::new(&join(&parts, true), flags) {
             Ok(r) => {
                 eprintln!("gpp: not a valid regex, searching it as plain text (-F)");
                 r
@@ -236,7 +236,7 @@ pub fn run(mut args: SearchArgs) -> Result<i32> {
         },
         Err(e) => anyhow::bail!("{e}"),
     };
-    let query = plan(&re.ast);
+    let query = plan(&re);
     let odd_encoding = args.encoding.as_deref().map(|e| !matches!(e.to_ascii_lowercase().as_str(), "auto" | "utf-8" | "utf8")).unwrap_or(false);
     let query = if args.invert_match || args.pre.is_some() || odd_encoding { Query::All } else { query };
     go(&args, query, re)

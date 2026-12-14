@@ -21,8 +21,6 @@ same -n -t rust KBox
 same -n -T c kmem_cache_alloc_node
 same -n -S -m 1 export_symbol_gpl
 same -n -S KMEM_cache_alloc_NODE
-same -n -P 'kmem_cache_alloc(?!_node)\w*\(' mm
-same -n -P 'struct (\w+) \*\1\b' mm
 same -n -U 'kmem_cache_alloc_node\([^)]*\n' mm
 same -n -l -v 'a' Documentation/admin-guide
 same -n kmem_cache_alloc_node mm include

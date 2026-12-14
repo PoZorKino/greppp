@@ -46,8 +46,14 @@ same "empty -f file matches nothing" "printf 'x\ny\n' | $G -f empty.txt; echo \$
 printf 'zz\n\n' > blank.txt
 same "-f with an empty line matches all" "printf 'x\ny\n' | $G -f blank.txt" "printf 'x\ny\n' | rg -f blank.txt"
 
-same "lookahead sees earlier group" "printf 'abcabc\nabcx\n' | $G -P '(abc)(?=\\1)'" "printf 'abcabc\nabcx\n' | rg -P '(abc)(?=\\1)'"
-same "lookahead capture used after" "printf 'abab\nabcd\n' | $G -P '(?=(ab))\\1\\1'" "printf 'abab\nabcd\n' | rg -P '(?=(ab))\\1\\1'"
+same "TRE backreference" "printf 'abcabc\nabcx\n' | $G '(abc)\\1'" "printf 'abcabc\n'"
+same "word boundary after a match" "printf 'foofoo foo\n' | $G -r '<\$1>' '\\b(foo)'" "printf '<foo>foo <foo>\n'"
+same "non-boundary after a match" "printf 'afoofoo\n' | $G -o '\\Bfoo'" "printf 'foo\nfoo\n'"
+same "anchor after a match" "printf 'aaa\n' | $G -o '^a'" "printf 'a\n'"
+same "binary byte matching" "printf '\\377abc\\000abc\n' | $G -a -o 'abc'" "printf 'abc\nabc\n'"
+same "TRE leftmost longest" "printf 'abc\n' | $G -o 'a|abc'" "printf 'abc\n'"
+same "TRE approximate match in index" "$G -c '(pim){~1}' t | cut -d: -f2" "echo 1"
+same "numbered captures" "printf 'ab a\n' | $G -r '\$2:\$1' '(a)(b)?'" "printf 'b:a :a\n'"
 same "-o empty matches over utf-8" "printf 'é1é\n' | $G -o '[0-9]*'" "printf 'é1é\n' | rg -o '[0-9]*'"
 
 cd /; rm -rf "$W"

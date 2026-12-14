@@ -4,7 +4,7 @@ use crate::search::{background_index, has_upper, indexed_candidates, walk_files,
 use crate::store::{self, Store};
 use anyhow::{Context, Result};
 use clap::Parser;
-use crate::engine::{Flags, Regex};
+use crate::engine::{next_char, Flags, Regex};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
@@ -17,7 +17,7 @@ const BINARY_PROBE: usize = 8192;
 #[command(
     name = "gpp replace",
     about = "replace a pattern in every file under a folder, the index skips files that can't match",
-    after_help = "the replacement can use $1, ${name} and $$ like rg -r, and \\n \\t \\\\ for newline, tab, backslash.\nmatches stay inside one line unless -U.\nfiles are rewritten in place, check `git diff` after or use --dry-run first."
+    after_help = "the replacement can use $1, ${2} and $$ like rg -r, and \\n \\t \\\\ for newline, tab, backslash.\nmatches stay inside one line unless -U.\nfiles are rewritten in place, check `git diff` after or use --dry-run first."
 )]
 pub struct ReplaceArgs {
     pub pattern: String,
@@ -31,8 +31,6 @@ pub struct ReplaceArgs {
     pub fixed_strings: bool,
     #[arg(short = 'w', long)]
     pub word_regexp: bool,
-    #[arg(short = 'P', long)]
-    pub pcre2: bool,
     #[arg(short = 'U', long)]
     pub multiline: bool,
     #[arg(short = 'g', long, value_name = "GLOB")]
@@ -50,9 +48,9 @@ pub struct ReplaceArgs {
 pub fn run(a: ReplaceArgs) -> Result<i32> {
     let ci = a.ignore_case || (a.smart_case && !has_upper(&a.pattern));
     let pattern = if a.fixed_strings { crate::engine::escape(&a.pattern) } else { a.pattern.clone() };
-    let re = Regex::new(&pattern, Flags { ci, word: a.word_regexp, pcre: a.pcre2, multiline: a.multiline })
+    let re = Regex::new(&pattern, Flags { ci, word: a.word_regexp, multiline: a.multiline })
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let query = plan(&re.ast);
+    let query = plan(&re);
     go(&a, &query, re)
 }
 
@@ -68,9 +66,6 @@ fn replace_in(m: &Regex, hay: &[u8], rep: &[u8], literal: bool, dst: &mut Vec<u8
     let mut pos = 0;
     let mut last = 0;
     while pos <= hay.len() {
-        for c in caps.iter_mut() {
-            *c = None;
-        }
         if !m.captures_at(hay, pos, &mut caps) {
             break;
         }
@@ -89,16 +84,8 @@ fn replace_in(m: &Regex, hay: &[u8], rep: &[u8], literal: bool, dst: &mut Vec<u8
     n
 }
 
-fn next_char(h: &[u8], i: usize) -> usize {
-    let mut j = i + 1;
-    while j < h.len() && h[j] & 0xC0 == 0x80 {
-        j += 1;
-    }
-    j
-}
-
 fn rewrite(m: &Regex, data: &[u8], rep: &[u8], literal: bool, multiline: bool) -> Option<(Vec<u8>, Change)> {
-    if data[..data.len().min(BINARY_PROBE)].contains(&0) || !m.is_match(data) {
+    if data[..data.len().min(BINARY_PROBE)].contains(&0) || m.find_literal(data, 0) == Some(usize::MAX) {
         return None;
     }
     let mut out = Vec::with_capacity(data.len() + data.len() / 8);

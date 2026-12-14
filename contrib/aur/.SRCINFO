@@ -8,6 +8,7 @@ pkgbase = greppp-git
 	license = MIT
 	makedepends = cargo
 	makedepends = git
+	makedepends = clang
 	depends = gcc-libs
 	depends = glibc
 	provides = greppp

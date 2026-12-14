@@ -1,0 +1,32 @@
+name: Install TRE build dependencies
+description: Set up Autotools and libclang for tre-regex
+runs:
+  using: composite
+  steps:
+    - if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y autoconf automake libtool gettext autopoint libclang-dev
+    - if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        brew install autoconf automake libtool gettext
+        echo "$(brew --prefix gettext)/bin" >> "$GITHUB_PATH"
+    - if: runner.os == 'Windows'
+      uses: msys2/setup-msys2@v2
+      with:
+        msystem: MINGW64
+        install: >-
+          base-devel autoconf-wrapper automake-wrapper libtool gettext-devel
+          mingw-w64-x86_64-gcc mingw-w64-x86_64-clang
+    - if: runner.os == 'Windows'
+      shell: msys2 {0}
+      run: |
+        cygpath -w /usr/bin >> "$GITHUB_PATH"
+        cygpath -w /mingw64/bin >> "$GITHUB_PATH"
+        echo "LIBCLANG_PATH=$(cygpath -w /mingw64/bin)" >> "$GITHUB_ENV"
+        echo "MSYSTEM=MINGW64" >> "$GITHUB_ENV"
+    - if: runner.os == 'Windows'
+      shell: pwsh
+      run: rustup default stable-x86_64-pc-windows-gnu

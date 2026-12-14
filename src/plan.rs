@@ -1,11 +1,12 @@
 use crate::scan::{fold, trigram};
 use crate::seg::Segment;
-use crate::engine::Node;
+use crate::engine::Regex;
+use regex_syntax::hir::{Class, Hir, HirKind};
 use std::collections::BTreeSet;
 use std::fmt;
 
 const MAX_SET: usize = 64;
-const MAX_CLASS: u32 = 16;
+const MAX_CLASS: usize = 16;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Query {
@@ -22,8 +23,11 @@ enum Info {
     Match(Query),
 }
 
-pub fn plan(n: &Node) -> Query {
-    simplify(to_query(analyze(n)))
+pub fn plan(re: &Regex) -> Query {
+    match &re.hints {
+        Some(hir) => simplify(to_query(analyze(hir))),
+        None => Query::All,
+    }
 }
 
 fn one(s: Vec<u8>) -> Set {
@@ -36,54 +40,36 @@ fn fold_all(b: &[u8]) -> Vec<u8> {
     b.iter().map(|&c| fold(c)).collect()
 }
 
-fn char_bytes(c: u32) -> Option<Vec<u8>> {
-    let ch = char::from_u32(c)?;
-    let mut b = [0u8; 4];
-    Some(fold_all(ch.encode_utf8(&mut b).as_bytes()))
-}
-
-fn analyze(n: &Node) -> Info {
-    match n {
-        Node::Empty | Node::Look(_) | Node::Around { .. } => Info::Exact(one(Vec::new())),
-        Node::Lit { c, ci } => {
+fn analyze(n: &Hir) -> Info {
+    match n.kind() {
+        HirKind::Empty | HirKind::Look(_) => Info::Exact(one(Vec::new())),
+        HirKind::Literal(lit) => Info::Exact(one(fold_all(&lit.0))),
+        HirKind::Class(Class::Unicode(class)) => {
+            let size: usize = class.ranges().iter().map(|range| range.len()).sum();
+            if size == 0 || size > MAX_CLASS {
+                return Info::Match(Query::All);
+            }
             let mut set = Set::new();
-            set.extend(char_bytes(*c as u32));
-            if *ci {
-                for &v in crate::engine::class::fold_variants(*c as u32) {
-                    set.extend(char_bytes(v));
+            for range in class.ranges() {
+                for c in range.start()..=range.end() {
+                    set.insert(fold_all(c.encode_utf8(&mut [0; 4]).as_bytes()));
                 }
             }
             Info::Exact(set)
         }
-        Node::Class(r) => {
-            let mut n = 0u32;
-            for &(a, b) in r {
-                n += b - a + 1;
-                if n > MAX_CLASS {
-                    return Info::Match(Query::All);
-                }
-            }
-            let mut set = Set::new();
-            for &(a, b) in r {
-                for c in a..=b {
-                    set.extend(char_bytes(c));
-                }
-            }
-            Info::Exact(set)
-        }
-        Node::Any { .. } | Node::Backref { .. } => Info::Match(Query::All),
-        Node::Group { node, .. } => analyze(node),
-        Node::Repeat { node, min, max, .. } => {
-            if *min == 0 {
+        HirKind::Class(_) => Info::Match(Query::All),
+        HirKind::Capture(group) => analyze(&group.sub),
+        HirKind::Repetition(rep) => {
+            if rep.min == 0 {
                 Info::Match(Query::All)
-            } else if *min == 1 && *max == Some(1) {
-                analyze(node)
+            } else if rep.min == 1 && rep.max == Some(1) {
+                analyze(&rep.sub)
             } else {
-                Info::Match(to_query(analyze(node)))
+                Info::Match(to_query(analyze(&rep.sub)))
             }
         }
-        Node::Concat(subs) => concat(subs),
-        Node::Alt(subs) => alternation(subs),
+        HirKind::Concat(subs) => concat(subs),
+        HirKind::Alternation(subs) => alternation(subs),
     }
 }
 
@@ -99,7 +85,7 @@ fn cross(a: &Set, b: &Set) -> Set {
     out
 }
 
-fn concat(subs: &[Node]) -> Info {
+fn concat(subs: &[Hir]) -> Info {
     let mut cur = one(Vec::new());
     let mut parts = Vec::new();
     for s in subs {
@@ -127,7 +113,7 @@ fn concat(subs: &[Node]) -> Info {
     }
 }
 
-fn alternation(subs: &[Node]) -> Info {
+fn alternation(subs: &[Hir]) -> Info {
     let infos: Vec<Info> = subs.iter().map(analyze).collect();
     let all_exact = infos.iter().all(|i| matches!(i, Info::Exact(_)));
     let total: usize = infos.iter().map(|i| if let Info::Exact(s) = i { s.len() } else { 0 }).sum();
@@ -318,7 +304,7 @@ mod tests {
 
     fn p(re: &str, ci: bool) -> String {
         let r = Regex::new(re, Flags { ci, ..Default::default() }).unwrap();
-        plan(&r.ast).to_string()
+        plan(&r).to_string()
     }
 
     #[test]
@@ -351,5 +337,14 @@ mod tests {
     #[test]
     fn small_class() {
         assert_eq!(p("ab[cd]", false), r#"("abc" | "abd")"#);
+    }
+
+    #[test]
+    fn tre_extensions_do_not_require_exact_trigrams() {
+        for pattern in [r"(hello){~1}", r"(abc)\1", "(?i)hello", r"\Qfoo.bar\E"] {
+            let re = Regex::new(pattern, Flags::default()).unwrap();
+            assert_eq!(plan(&re), Query::All);
+            assert!(!re.has_literal());
+        }
     }
 }

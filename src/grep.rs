@@ -1,4 +1,4 @@
-use crate::engine::Regex;
+use crate::engine::{next_char, Regex};
 use std::io::Read;
 use std::path::Path;
 
@@ -105,14 +105,6 @@ fn binary_cut(o: &Opts, d: &[u8]) -> usize {
 struct Hit {
     start: usize,
     end: usize,
-}
-
-fn next_char(h: &[u8], i: usize) -> usize {
-    let mut j = i + 1;
-    while j < h.len() && h[j] & 0xC0 == 0x80 {
-        j += 1;
-    }
-    j
 }
 
 fn line_end(d: &[u8], at: usize) -> usize {
@@ -294,10 +286,7 @@ impl Printer<'_> {
         let mut last_end: Option<usize> = None;
         let mut caps = vec![None; self.re.slots()];
         while pos <= line.len() {
-            for c in caps.iter_mut() {
-                *c = None;
-            }
-            if !self.re.captures_at_any(line, pos, &mut caps) {
+            if !self.re.captures_at(line, pos, &mut caps) {
                 break;
             }
             let (s, e) = (caps[0].unwrap(), caps[1].unwrap());
@@ -355,10 +344,7 @@ impl Printer<'_> {
             }
         };
         while pos <= end {
-            for c in caps.iter_mut() {
-                *c = None;
-            }
-            if !self.re.captures_at_any(&d[..(end + 1).min(d.len())], pos, &mut caps) {
+            if !self.re.captures_at(&d[..(end + 1).min(d.len())], pos, &mut caps) {
                 break;
             }
             let (s, e) = (caps[0].unwrap(), caps[1].unwrap());
@@ -366,7 +352,7 @@ impl Printer<'_> {
                 break;
             }
             if s == e && last_end == Some(s) {
-                pos = s + 1;
+                pos = next_char(d, s);
                 continue;
             }
             let piece = self.piece_bytes(d, s, e, &caps);
@@ -383,7 +369,7 @@ impl Printer<'_> {
                 shown = e;
             }
             last_end = Some(e);
-            pos = if e > s { e } else { e + 1 };
+            pos = if e > s { e } else { next_char(d, e) };
         }
         if !self.o.only_matching {
             if shown < end {
