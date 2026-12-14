@@ -24,7 +24,7 @@ indexes live in `~/.cache/gpp` (`%LOCALAPPDATA%\gpp` on windows, or `$GPP_INDEX_
 ## install
 
 ```
-cargo install --git https://github.com/PoZorKino/greppp
+cargo install greppp
 ```
 
 arch linux, until it's on the aur:

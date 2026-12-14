@@ -4,6 +4,12 @@ version = "0.1.0"
 license = "AGPL-3.0-only"
 edition = "2021"
 rust-version = "1.91"
+description = "grep with an index: same output as ripgrep, 10-100x faster on big repos"
+repository = "https://github.com/PoZorKino/greppp"
+readme = "README.md"
+keywords = ["grep", "search", "trigram", "index", "ripgrep"]
+categories = ["command-line-utilities", "text-processing", "filesystem"]
+include = ["src/**/*", "Cargo.toml", "Cargo.lock", "README.md", "LICENSE"]
 
 [[bin]]
 name = "gpp"
