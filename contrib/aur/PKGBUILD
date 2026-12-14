@@ -1,6 +1,6 @@
 pkgname=greppp-git
 _name=greppp
-pkgver=r8.e4bdfb3
+pkgver=r7.2f0a2e1
 pkgrel=1
 pkgdesc="grep with an index: same output as ripgrep, 10-100x faster on big repos"
 arch=('x86_64' 'aarch64')
