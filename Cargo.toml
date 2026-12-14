@@ -27,6 +27,7 @@ memmap2 = "0.9"
 rayon = "1"
 regex-syntax = "0.8"
 termcolor = "1"
+grep-pcre2 = "0.1"
 notify = "8"
 
 [profile.release]

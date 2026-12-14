@@ -19,15 +19,51 @@ use store::{Config, Store};
 )]
 pub struct SearchArgs {
     pub pattern: String,
-    pub path: Option<PathBuf>,
+    pub paths: Vec<PathBuf>,
     #[arg(short = 'i', long)]
     pub ignore_case: bool,
+    #[arg(short = 'S', long, help = "case insensitive unless the pattern has an uppercase letter")]
+    pub smart_case: bool,
     #[arg(short = 'F', long)]
     pub fixed_strings: bool,
     #[arg(short = 'w', long)]
     pub word_regexp: bool,
+    #[arg(short = 'P', long, help = "use PCRE2 (lookarounds, backreferences)")]
+    pub pcre2: bool,
+    #[arg(short = 'U', long, help = "let matches span lines")]
+    pub multiline: bool,
+    #[arg(short = 'v', long)]
+    pub invert_match: bool,
     #[arg(short = 'l', long)]
     pub files_with_matches: bool,
+    #[arg(short = 'c', long)]
+    pub count: bool,
+    #[arg(short = 'o', long)]
+    pub only_matching: bool,
+    #[arg(short = 'm', long, value_name = "NUM")]
+    pub max_count: Option<u64>,
+    #[arg(short = 'A', long, value_name = "NUM")]
+    pub after_context: Option<usize>,
+    #[arg(short = 'B', long, value_name = "NUM")]
+    pub before_context: Option<usize>,
+    #[arg(short = 'C', long, value_name = "NUM")]
+    pub context: Option<usize>,
+    #[arg(short = 'g', long, value_name = "GLOB", help = "only search files matching GLOB, !GLOB to exclude")]
+    pub glob: Vec<String>,
+    #[arg(short = 't', long = "type", value_name = "TYPE")]
+    pub types: Vec<String>,
+    #[arg(short = 'T', long = "type-not", value_name = "TYPE")]
+    pub types_not: Vec<String>,
+    #[arg(short = 'n', long, overrides_with = "no_line_number")]
+    pub line_number: bool,
+    #[arg(short = 'N', long, overrides_with = "line_number")]
+    pub no_line_number: bool,
+    #[arg(long, overrides_with = "no_heading")]
+    pub heading: bool,
+    #[arg(long, overrides_with = "heading")]
+    pub no_heading: bool,
+    #[arg(long)]
+    pub json: bool,
     #[arg(long, help = "rescan changed files before searching")]
     pub fresh: bool,
     #[arg(long)]

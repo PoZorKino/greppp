@@ -15,7 +15,7 @@ gpp -i -w nullptr
 - a pattern that isn't valid regex (like `-> {`) is searched as plain text
 - `gpp daemon [dir...]` watches every indexed folder (or the ones given) and keeps the index live, edits show up in ~150 ms
 - `gpp list` shows indexed folders and whether a daemon has them
-- search flags: `-i` `-F` `-w` `-l` `--fresh` `--stats` `--color auto|always|never`
+- search flags work like rg: `-i` `-S` `-F` `-w` `-P` (pcre2) `-U` (multiline) `-v` `-l` `-c` `-o` `-m NUM` `-A/-B/-C NUM` `-g GLOB` `-t/-T TYPE` `-n/-N` `--heading/--no-heading` `--json` `--color`, several paths at once, and `cmd | gpp pattern` reads stdin. plus `--fresh` and `--stats`. `tests/parity.sh` checks them against rg line for line
 
 without a daemon, `--fresh` does a quick stat scan first (~0.2 s on 40k files) so results are never stale.
 
