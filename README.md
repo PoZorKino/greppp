@@ -1,3 +1,4 @@
+<sup>note for future: no, there will not be a cryptocoin that is associated with greppp.</sup>
 # greppp
 
 grep with an index. `gpp` keeps a trigram index of every text file under a folder, so a search only opens the few files that can match. output is the same as `rg -n`, `tests/parity.sh` checks that line for line.
