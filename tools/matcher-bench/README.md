@@ -2,6 +2,8 @@
 
 See [the combined 228-case run](race-results.md) for the latest full, VM and mixed measurements and [per-pattern timings](race-results.tsv).
 
+For single-worker and multithreaded counts (`-c`) and single-worker numbered output (`-n`) on a 774 MiB Linux source file, see [large-file results and reproduction](large-results.md).
+
 Run this from the repository root with a path to a text file.
 
 ~~~sh

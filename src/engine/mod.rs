@@ -63,6 +63,7 @@ pub struct Regex {
     pub ast: Node,
     literal: Option<Vec<Literal>>,
     exact_literal: bool,
+    line_filter: Option<LineFilter>,
     shared_prefix: Option<memchr::memmem::Finder<'static>>,
     folded: Option<Folded>,
     ascii_run: Option<AsciiRun>,
@@ -212,6 +213,81 @@ fn shared_prefix(lits: &[Literal]) -> Option<memchr::memmem::Finder<'static>> {
         prefix = &prefix[..n];
     }
     Some(memchr::memmem::Finder::new(prefix).into_owned())
+}
+
+enum LineFilter {
+    Suffix(memchr::memmem::Finder<'static>),
+    EndByte(u8),
+    Pair([u8; 2], [u8; 2]),
+}
+
+impl LineFilter {
+    fn compile(node: &Node, lits: &[Literal]) -> Option<Self> {
+        if lits.len() == 1 {
+            if lits[0].bytes.len() != 1 { return None; }
+            let Node::Concat(items) = node else { return None };
+            return items.windows(2).filter_map(|pair| {
+                let a = Self::range(&pair[0])?;
+                let b = Self::range(&pair[1])?;
+                Some((a, b))
+            }).min_by_key(|(a, b)| (a[1] as u16 + 1) * (b[1] as u16 + 1))
+                .map(|(a, b)| Self::Pair(a, b));
+        }
+        if let Node::Concat(items) = node {
+            if let Some(Node::Lit { c, ci: false }) = items.last() {
+                if c.is_ascii_punctuation() { return Some(Self::EndByte(*c as u8)); }
+            }
+        }
+        if lits.len() < 2 || lits.iter().any(|l| l.ci || l.bytes.len() > 128) { return None; }
+        let mut suffix = lits[0].bytes.as_slice();
+        for lit in &lits[1..] {
+            let n = suffix.iter().rev().zip(lit.bytes.iter().rev()).take_while(|(a, b)| a == b).count();
+            if n < 3 { return None; }
+            suffix = &suffix[suffix.len() - n..];
+        }
+        Some(Self::Suffix(memchr::memmem::Finder::new(suffix).into_owned()))
+    }
+
+    fn range(n: &Node) -> Option<[u8; 2]> {
+        let n = match n {
+            Node::Repeat { node, min: 1.., .. } => node.as_ref(),
+            other => other,
+        };
+        match n {
+            Node::Lit { c, ci: false } if c.is_ascii_punctuation() => Some([*c as u8, 0]),
+            Node::Class(r) => {
+                let &(lo, hi) = r.first()?;
+                if hi >= 128 || (lo..=hi).contains(&10) || r.get(1).is_some_and(|x| x.0 < 128) { return None; }
+                Some([lo as u8, (hi - lo) as u8])
+            }
+            _ => None,
+        }
+    }
+
+    fn pair(hay: &[u8], [a, aw]: [u8; 2], [b, bw]: [u8; 2]) -> Option<usize> {
+        #[cfg(not(target_arch = "x86_64"))]
+        let at = 0;
+        #[cfg(target_arch = "x86_64")]
+        let mut at = 0;
+        #[cfg(target_arch = "x86_64")]
+        while hay.len() - at >= 17 {
+            use std::arch::x86_64::*;
+            let mask = unsafe {
+                let x = _mm_loadu_si128(hay[at..].as_ptr().cast());
+                let y = _mm_loadu_si128(hay[at+1..].as_ptr().cast());
+                let within = |v, low: u8, width: u8| {
+                    let off = _mm_sub_epi8(v, _mm_set1_epi8(low as i8));
+                    _mm_cmpeq_epi8(off, _mm_min_epu8(off, _mm_set1_epi8(width as i8)))
+                };
+                let both = _mm_and_si128(within(x, a, aw), within(y, b, bw));
+                _mm_movemask_epi8(_mm_or_si128(x, both))
+            };
+            if mask != 0 { return Some(at + mask.trailing_zeros() as usize); }
+            at += 16;
+        }
+        hay[at..].windows(2).position(|w| w[0] >= 128 ||
+            w[0].wrapping_sub(a) <= aw && w[1].wrapping_sub(b) <= bw).map(|i| at + i)
+    }
 }
 
 fn find_shared(prefix: &memchr::memmem::Finder<'_>, lits: &[Literal], hay: &[u8], from: usize) -> Option<usize> {
@@ -370,6 +446,23 @@ impl LineScan<'_> {
         let lits = self.re.literal.as_ref()?;
         if let Some(prefix) = &self.re.shared_prefix {
             return find_shared(prefix, lits, hay, from);
+        }
+        if let Some(filter) = &self.re.line_filter {
+            let suffix = match filter {
+                LineFilter::Pair(a, b) => return LineFilter::pair(hay.get(from..)?, *a, *b).map(|i| from + i),
+                LineFilter::EndByte(b) => return memchr::memchr(*b, hay.get(from..)?).map(|i| from + i),
+                LineFilter::Suffix(f) => f,
+            };
+            let mut at = from;
+            while let Some(i) = suffix.find(hay.get(at..)?) {
+                at += i;
+                let end = at + suffix.needle().len();
+                if lits.iter().any(|l| hay[from..end].ends_with(&l.bytes)) {
+                    return Some(at);
+                }
+                at += 1;
+            }
+            return None;
         }
         let mut best: Option<usize> = None;
         for (k, lit) in lits.iter().enumerate() {
@@ -552,6 +645,8 @@ impl Regex {
             lit.finder = Some(memchr::memmem::Finder::new(&lit.bytes).into_owned());
         }
         let shared_prefix = literal.as_deref().and_then(shared_prefix);
+        let line_filter = literal.as_deref().filter(|_| shared_prefix.is_none())
+            .and_then(|l| LineFilter::compile(&node, l));
         let folded = Folded::compile(&node);
         let exact_literal = exact_literal(&node);
         let ascii_run = AsciiRun::compile(&node);
@@ -601,7 +696,7 @@ impl Regex {
             packed::Packed::compile(&prog, if exact_literal { literal.as_deref() } else { None }, &node).map(Special::Packed)
                 .or_else(|| if literal.is_none() { required_pair(&node) } else { None })
         } else { None };
-        Ok(Regex { special, edges: LineEdges::compile(&node), precheck, min_bytes: min_bytes(&node), dfa, multiline, prog, groups: parsed.groups, names: parsed.names, ast: user, literal, exact_literal, shared_prefix, folded, ascii_run })
+        Ok(Regex { special, edges: LineEdges::compile(&node), precheck, min_bytes: min_bytes(&node), dfa, multiline, prog, groups: parsed.groups, names: parsed.names, ast: user, literal, exact_literal, shared_prefix, line_filter, folded, ascii_run })
     }
 
     pub fn group_index(&self, name: &str) -> Option<usize> {

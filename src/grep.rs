@@ -2,6 +2,8 @@ use crate::engine::Regex;
 use std::io::Read;
 use std::path::Path;
 
+#[derive(Clone)]
+#[cfg_attr(test, derive(Default))]
 pub struct Opts {
     pub text: bool,
     pub encoding: Option<&'static encoding_rs::Encoding>,
@@ -122,7 +124,7 @@ fn line_start(d: &[u8], at: usize) -> usize {
     memchr::memrchr(b'\n', &d[..at]).map(|i| i + 1).unwrap_or(0)
 }
 
-fn matched_lines(o: &Opts, re: &Regex, d: &[u8], mut scan: Option<crate::engine::LineScan>, first: Option<usize>) -> Vec<Hit> {
+fn matched_lines(o: &Opts, re: &Regex, d: &[u8], scan: Option<crate::engine::LineScan>, first: Option<usize>) -> Vec<Hit> {
     let mut out = Vec::new();
     let limit = o.max_count.unwrap_or(u64::MAX);
     if limit == 0 {
@@ -175,20 +177,32 @@ fn matched_lines(o: &Opts, re: &Regex, d: &[u8], mut scan: Option<crate::engine:
         }
         return out;
     }
+    visit_lines(o, re, d, scan, first, |hit| out.push(hit));
+    out
+}
+
+fn visit_lines(
+    o: &Opts, re: &Regex, d: &[u8], mut scan: Option<crate::engine::LineScan>,
+    first: Option<usize>, mut emit: impl FnMut(Hit),
+) -> u64 {
+    let limit = o.max_count.unwrap_or(u64::MAX);
+    if limit == 0 { return 0; }
+    let mut count = 0;
     if let Some(scan) = scan.as_mut() {
         let mut candidate = first;
         while let Some(i) = candidate.filter(|&i| i < d.len()) {
             let ls = line_start(d, i);
             let le = line_end(d, i);
             if scan.matches_candidate(&d[ls..le]) {
-                out.push(Hit { start: ls, end: le });
-                if out.len() as u64 >= limit {
+                emit(Hit { start: ls, end: le });
+                count += 1;
+                if count >= limit {
                     break;
                 }
             }
             candidate = scan.next_at(d, le + 1);
         }
-        return out;
+        return count;
     }
     let mut at = 0;
     while at < d.len() {
@@ -200,14 +214,54 @@ fn matched_lines(o: &Opts, re: &Regex, d: &[u8], mut scan: Option<crate::engine:
             re.is_match(line)
         };
         if hit != o.invert {
-            out.push(Hit { start: at, end: le });
-            if out.len() as u64 >= limit {
+            emit(Hit { start: at, end: le });
+            count += 1;
+            if count >= limit {
                 break;
             }
         }
         at = le + 1;
     }
-    out
+    count
+}
+
+fn count_block(o: &Opts, re: &Regex, data: &[u8]) -> Option<u64> {
+    if !o.text && memchr::memchr(0, data).is_some() { return None; }
+    let mut scan = if o.invert { None } else { re.line_scan(data) };
+    let first = scan.as_mut().and_then(|s| s.next_at(data, 0));
+    Some(visit_lines(o, re, data, scan, first, |_| {}))
+}
+
+const BLOCK: usize = 256 * 1024;
+
+fn count_large(o: &Opts, re: &Regex, data: &[u8]) -> Option<u64> {
+    use rayon::prelude::*;
+
+    let blocks = data.len().div_ceil(BLOCK);
+    let count = |index: usize| {
+        let mut start = index * BLOCK;
+        let mut end = (start + BLOCK).min(data.len());
+        if start != 0 && data[start - 1] != b'\n' {
+            let Some(i) = memchr::memchr(b'\n', &data[start..end]) else { return Some(0) };
+            start += i + 1;
+            if start == end { return Some(0); }
+        }
+        if end < data.len() && data[end - 1] != b'\n' {
+            end = (line_end(data, end) + 1).min(data.len());
+        }
+        count_block(o, re, &data[start..end])
+    };
+    let workers = crate::scan::threads().max(1).min(blocks);
+    if workers <= 1 {
+        return (0..blocks).map(count).sum();
+    }
+    if workers >= rayon::current_num_threads() {
+        return (0..blocks).into_par_iter().map(count).sum();
+    }
+    let group = blocks.div_ceil(workers);
+    (0..workers).into_par_iter().map(|i| {
+        (i * group..((i + 1) * group).min(blocks)).map(count).sum::<Option<u64>>()
+    }).sum()
 }
 
 fn json_str(out: &mut Vec<u8>, b: &[u8]) {
@@ -274,7 +328,8 @@ impl Printer<'_> {
             if self.o.color {
                 self.out.extend_from_slice(LINE.as_bytes());
             }
-            self.out.extend_from_slice(lineno.to_string().as_bytes());
+            use std::io::Write;
+            write!(&mut self.out, "{lineno}").unwrap();
             if self.o.color {
                 self.out.extend_from_slice(RESET.as_bytes());
             }
@@ -455,14 +510,74 @@ impl Printer<'_> {
     }
 }
 
+fn count_output(o: &Opts, path: Option<&[u8]>, n: u64) -> (Vec<u8>, bool) {
+    if n == 0 && !o.json { return (Vec::new(), false); }
+    let mut out = Vec::new();
+    if let Some(pth) = path {
+        if o.color {
+            out.extend_from_slice(PATH.as_bytes());
+        }
+        out.extend_from_slice(pth);
+        if o.color {
+            out.extend_from_slice(RESET.as_bytes());
+        }
+        out.push(b':');
+    }
+    out.extend_from_slice(format!("{n}\n").as_bytes());
+    (out, n > 0)
+}
+
+fn print_blocks(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> Option<(Vec<u8>, bool)> {
+    let mut p = Printer { o, re, path, out: Vec::new(), header_done: false };
+    let mut start = 0;
+    let mut lineno = 1;
+    while start < data.len() {
+        let mut end = (start + BLOCK).min(data.len());
+        if end < data.len() && data[end - 1] != b'\n' {
+            end = (line_end(data, end) + 1).min(data.len());
+        }
+        let block = &data[start..end];
+        if !o.text && memchr::memchr(0, block).is_some() { return None; }
+        let mut scan = if o.invert { None } else { re.line_scan(block) };
+        let first = scan.as_mut().and_then(|s| s.next_at(block, 0));
+        let mut counted = 0;
+        visit_lines(o, re, block, scan, first, |h| {
+            if o.line_number {
+                lineno += memchr::memchr_iter(b'\n', &block[counted..h.start]).count() as u64;
+                counted = h.end + 1;
+            }
+            p.line(block, h.start, h.end, lineno, true);
+            lineno += 1;
+        });
+        if o.line_number && end < data.len() {
+            lineno += memchr::memchr_iter(b'\n', &block[counted..]).count() as u64;
+        }
+        start = end;
+    }
+    Some((p.out, p.header_done))
+}
+
 pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8>, bool) {
     if o.multiline && !re.multiline {
-        let mut lo = clone_opts(o);
+        let mut lo = o.clone();
         lo.multiline = false;
         return search(&lo, re, data, path);
     }
     if !o.text && memchr::memchr(0, &data[..data.len().min(CHUNK)]).is_some() {
         return (Vec::new(), false);
+    }
+    let count_only = o.count && !o.multiline && !o.quiet && !o.files_only && !o.json;
+    if count_only && o.max_count.is_none() && data.len() >= 8 * 1024 * 1024 {
+        if let Some(n) = count_large(o, re, data) {
+            return count_output(o, path, n);
+        }
+    }
+    if data.len() >= BLOCK && !o.count && !o.multiline && !o.quiet && !o.files_only
+        && !o.json && !o.only_matching && o.max_count.is_none() && o.before == 0 && o.after == 0
+        && !o.color && o.replace.is_none() {
+        if let Some(result) = print_blocks(o, re, data, path) {
+            return result;
+        }
     }
     let mut scan = if o.multiline || o.invert { None } else { re.line_scan(data) };
     let first = match &mut scan {
@@ -473,9 +588,12 @@ pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8
         None => None,
     };
     let d = &data[..binary_cut(o, data)];
+    if count_only {
+        return count_output(o, path, visit_lines(o, re, d, scan, first, |_| {}));
+    }
     let quiet;
     let options = if o.quiet {
-        quiet = Opts { max_count: Some(1), ..clone_opts(o) };
+        quiet = Opts { max_count: Some(1), ..o.clone() };
         &quiet
     } else {
         o
@@ -518,18 +636,7 @@ pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8
         } else {
             hits.len() as u64
         };
-        if let Some(pth) = path {
-            if o.color {
-                p.out.extend_from_slice(PATH.as_bytes());
-            }
-            p.out.extend_from_slice(pth);
-            if o.color {
-                p.out.extend_from_slice(RESET.as_bytes());
-            }
-            p.out.push(b':');
-        }
-        p.out.extend_from_slice(format!("{n}\n").as_bytes());
-        return (p.out, hit);
+        return count_output(o, path, n);
     }
     if o.json {
         if !hit {
@@ -619,24 +726,82 @@ pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8
     (p.out, hit)
 }
 
-fn clone_opts(o: &Opts) -> Opts {
-    Opts {
-        text: o.text,
-        encoding: o.encoding,
-        pre: o.pre.clone(),
-        quiet: o.quiet,
-        replace: o.replace.clone(),
-        color: o.color,
-        heading: o.heading,
-        line_number: o.line_number,
-        files_only: o.files_only,
-        count: o.count,
-        json: o.json,
-        only_matching: o.only_matching,
-        invert: o.invert,
-        multiline: o.multiline,
-        before: o.before,
-        after: o.after,
-        max_count: o.max_count,
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::Flags;
+
+    #[test]
+    fn count_complete_lines_across_blocks() {
+        let mut data = vec![b'x'; 256 * 1024 - 2];
+        data.extend_from_slice(b"needle needle\n\n");
+        data.extend(std::iter::repeat_n(b'z', 1024 * 1024));
+        data.extend_from_slice(b"\n");
+        data.extend_from_slice("ſpin\nKey\n".as_bytes());
+        data.extend(b"123\n".repeat(2 * 1024 * 1024));
+        data.extend_from_slice(b"needle");
+        for (pat, n) in [
+            ("needle", 2),
+            ("needle|123", 2 + 2 * 1024 * 1024),
+            ("(?i)spin", 1),
+            ("(?i)key", 1),
+            ("^$", 1),
+            ("[0-9]{3}", 2 * 1024 * 1024),
+            ("never", 0),
+        ] {
+            let re = Regex::new(pat, Flags::default()).unwrap();
+            let o = Opts { count: true, ..Opts::default() };
+            assert_eq!(search(&o, &re, &data, Some(b"file")), count_output(&o, Some(b"file"), n), "{pat}");
+        }
+        let re = Regex::new("needle", Flags::default()).unwrap();
+        let o = Opts { count: true, invert: true, ..Opts::default() };
+        assert_eq!(search(&o, &re, &data, None), (b"2097156\n".to_vec(), true));
+        let o = Opts { invert: false, max_count: Some(1), ..o };
+        assert_eq!(search(&o, &re, &data, None), (b"1\n".to_vec(), true));
+    }
+
+    #[test]
+    fn numbered_blocks_match_line_by_line() {
+        let mut data = b"skip\n".repeat(BLOCK / 5 - 1);
+        data.extend_from_slice("xlock\nspin_lock\nstruct T {\nÄbc é\nAé b\nABC_1\n".as_bytes());
+        data.extend(std::iter::repeat_n(b'x', BLOCK * 2));
+        data.extend_from_slice(b"\nunion z {\nspin_unlock\nmutex_lock\nfor (x;y;z)\nABC_123");
+        for pattern in [
+            "spin_lock|spin_unlock|mutex_lock", r"(struct|union)\s+\w+\s*\{",
+            r"\p{Lu}\p{Ll}+ \p{Ll}+", r"[A-Z]{3,}_[0-9]+", r"for \(.*;.*;.*\)", "^skip$",
+        ] {
+            let re = Regex::new(pattern, Flags::default()).unwrap();
+            let mut expected = Vec::new();
+            for (i, line) in data.split(|&b| b == b'\n').enumerate() {
+                if re.find_at(line, 0).is_some() {
+                    expected.extend_from_slice(format!("{}:", i + 1).as_bytes());
+                    expected.extend_from_slice(line);
+                    expected.push(b'\n');
+                }
+            }
+            let o = Opts { line_number: true, ..Opts::default() };
+            assert_eq!(search(&o, &re, &data, None), (expected, true), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn count_retains_zero_output_for_json_without_candidates() {
+        let re = Regex::new(r"^\d", Flags::default()).unwrap();
+        let o = Opts { count: true, json: true, ..Opts::default() };
+        assert_eq!(search(&o, &re, b"abc\n", None), (b"0\n".to_vec(), false));
+    }
+
+    #[test]
+    fn count_preserves_file_relative_binary_cut() {
+        let mut data = b"abc\n".repeat(2 * 1024 * 1024);
+        let re = Regex::new("abc", Flags::default()).unwrap();
+        let mut o = Opts { count: true, ..Opts::default() };
+        data[9 * CHUNK + 101] = 0;
+        assert_eq!(search(&o, &re, &data, None), (b"147456\n".to_vec(), true));
+        o.text = true;
+        assert_eq!(search(&o, &re, &data, None), (b"2097151\n".to_vec(), true));
+        o.text = false;
+        data[0] = 0;
+        assert_eq!(search(&o, &re, &data, None), (Vec::new(), false));
     }
 }

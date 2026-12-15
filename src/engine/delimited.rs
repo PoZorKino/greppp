@@ -1,6 +1,7 @@
 use super::{class, exec, Look, Node};
 
 pub(super) enum Delimited {
+    Ordered(Vec<memchr::memmem::Finder<'static>>),
     Trailing { last: u128, skip: class::Ranges },
     Fields { open: Option<u8>, fields: Vec<Field> },
 }
@@ -21,6 +22,27 @@ impl Delimited {
             if last.iter().any(|&(_,hi)| hi >= 128) { return None; }
             let last = (0..128).fold(0, |m, c| m | ((class::contains(last,c) as u128) << c));
             return Some(Box::new(Self::Trailing { last, skip: skip.clone() }));
+        }
+        if nodes.iter().any(|n| matches!(n, Node::Repeat { node, min: 0, max: None, .. }
+            if matches!(node.as_ref(), Node::Any { .. }))) {
+            let mut pieces = Vec::new();
+            let mut literal = Vec::new();
+            for item in nodes {
+                match item {
+                    Node::Lit { c, ci: false } if c.is_ascii() => literal.push(*c as u8),
+                    Node::Repeat { node, min: 0, max: None, .. } if matches!(node.as_ref(), Node::Any { .. }) => {
+                        if !literal.is_empty() {
+                            pieces.push(memchr::memmem::Finder::new(&literal).into_owned());
+                            literal.clear();
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            if !literal.is_empty() {
+                pieces.push(memchr::memmem::Finder::new(&literal).into_owned());
+            }
+            return (pieces.len() >= 2).then(|| Box::new(Self::Ordered(pieces)));
         }
         let open = match nodes.first()? {
             Node::Look(Look::StartText | Look::StartLine) => None,
@@ -48,6 +70,15 @@ impl Delimited {
     pub(super) fn search(&self, h: &[u8]) -> Option<bool> {
         if !matches!(self, Self::Fields { open: Some(_), .. }) && memchr::memchr(b'\n', h).is_some() {
             return None;
+        }
+        if let Self::Ordered(pieces) = self {
+            if !h.is_ascii() { return None; }
+            let mut rest = h;
+            for piece in pieces {
+                let Some(pos) = piece.find(rest) else { return Some(false) };
+                rest = &rest[pos + piece.needle().len()..];
+            }
+            return Some(true);
         }
         let Self::Fields { open, fields } = self else {
             let Self::Trailing { last, skip } = self else { unreachable!() };

@@ -72,6 +72,10 @@ builds for windows with plain `cargo install`, there's no C code. on NTFS, `gpp 
 
 ## numbers
 
+For a single large file, [these benchmarks](tools/matcher-bench/large-results.md) compare elapsed and CPU time for counts and numbered output. The 11/11 result against rg was for **multithreaded `gpp -c`** on a machine with 16 logical CPUs. Unlimited line counts on files of at least 8 MiB can use multiple workers. Set `GPP_THREADS=1` to measure one worker. Numbered output (`-n`) scans a single file sequentially.
+
+### indexed directory searches
+
 linux kernel, 97k files, 1.6 GB of text, nvme, 16 cores:
 
 | | grep | rg | gpp |
@@ -148,6 +152,7 @@ daemon, 14k file tree: single edit visible in 140 ms, 5000 new files in 450 ms, 
 
 ## known limitations
 
+- ordinary `-c` searches on explicitly named files count past NUL bytes. printing and directory searches still stop at a binary cutoff that can differ from rg. use `-a` to search the entire file as text
 - patterns with no 3-character literal (`a.*b`, `\w+`, `-v`) give the index nothing to look up, so they read every file and run at rg speed. every trigram index (zoekt, codesearch, qgrep) has this
 - `gpp fsmonitor`: on huge repos git still walks its own untracked cache, so expect ~3-4x on `git status`, not 10x. if your git has its own fsmonitor daemon (2.4x+), `--install` uses that, it's a bit faster than any hook
 - if the folder has more subfolders than `fs.inotify.max_user_watches`, the daemon falls back to rescanning it every 30 s and prints the `sysctl` line to raise the limit

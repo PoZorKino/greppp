@@ -50,6 +50,13 @@ same "lookahead sees earlier group" "printf 'abcabc\nabcx\n' | $G -P '(abc)(?=\\
 same "lookahead capture used after" "printf 'abab\nabcd\n' | $G -P '(?=(ab))\\1\\1'" "printf 'abab\nabcd\n' | rg -P '(?=(ab))\\1\\1'"
 same "-o empty matches over utf-8" "printf 'é1é\n' | $G -o '[0-9]*'" "printf 'é1é\n' | rg -o '[0-9]*'"
 
+{ printf 'needle\n'; head -c 8388610 /dev/zero | tr '\000' x; printf '\nneedle\000x\nneedle'; } > late-nul
+for workers in 1 16; do
+    for opts in '-c' '-vc' '-cm2' '-Uic' '-wc'; do
+        same "explicit late NUL $opts ($workers workers)" "GPP_THREADS=$workers $G $opts needle late-nul; echo \$?" "rg $opts needle late-nul; echo \$?"
+    done
+done
+
 for offset in 65535 65536 65537; do
     { printf 'copy_to\n'; head -c "$((offset - 8))" /dev/zero | tr '\000' x; printf '\000\ncopy_from\n'; } > cutoff
     want=1

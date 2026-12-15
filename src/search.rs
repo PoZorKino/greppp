@@ -63,6 +63,7 @@ fn opts(a: &SearchArgs) -> Result<Opts> {
 #[derive(Clone, Copy)]
 enum Src<'a> {
     File(&'a Path),
+    Explicit(&'a Path),
     Stdin,
 }
 
@@ -133,7 +134,7 @@ impl Out {
     fn search(&self, re: &Regex, src: Src) {
         let (data, shown) = match src {
             Src::Stdin => (grep::load(&self.o, None), None),
-            Src::File(full) => {
+            Src::File(full) | Src::Explicit(full) => {
                 let shown = match &self.cwd {
                     Some(c) => full.strip_prefix(c).map(Path::to_path_buf).unwrap_or_else(|_| full.to_path_buf()),
                     None => full.to_path_buf(),
@@ -148,7 +149,16 @@ impl Out {
             n if self.o.files_only || self.o.json || self.names => n,
             _ => None,
         };
-        let (buf, hit) = grep::search(&self.o, re, &data, name.as_deref());
+        let opts;
+        let o = &self.o;
+        let o = if matches!(src, Src::Explicit(_)) && o.count && !o.quiet && !o.files_only
+            && !o.json && o.pre.is_none() && o.encoding.is_none() {
+            opts = Opts { text: true, ..o.clone() };
+            &opts
+        } else {
+            o
+        };
+        let (buf, hit) = grep::search(o, re, &data, name.as_deref());
         if hit {
             if self.o.quiet {
                 std::process::exit(0);
@@ -348,7 +358,7 @@ fn search_target(
     t0: Instant,
 ) -> Result<()> {
     if target.is_file() {
-        out.search(m, Src::File(target));
+        out.search(m, Src::Explicit(target));
         return Ok(());
     }
     let Some(root) = store::find(target) else {
@@ -476,7 +486,7 @@ pub(crate) fn walk_files(target: &Path, filter: &Filter) -> Vec<PathBuf> {
 
 fn plain_scan(target: &Path, m: &Regex, filter: &Filter, out: &Out) {
     if target.is_file() {
-        out.search(m, Src::File(target));
+        out.search(m, Src::Explicit(target));
         return;
     }
     if out.sort.is_some() {
