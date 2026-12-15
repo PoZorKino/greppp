@@ -227,7 +227,14 @@ impl P<'_> {
     }
 
     fn lit(&self, c: char, fl: &Fl) -> Node {
-        Node::Lit { c, ci: fl.i && !class::fold_variants(c as u32).is_empty() }
+        if !fl.i {
+            return Node::Lit { c, ci: false };
+        }
+        let variants = class::fold_variants(c as u32);
+        if fl.u && c.is_ascii() && variants.iter().any(|&v| v >= 128) {
+            return self.cls(vec![(c as u32, c as u32)], fl);
+        }
+        Node::Lit { c, ci: !variants.is_empty() }
     }
 
     fn cls(&self, r: Ranges, fl: &Fl) -> Node {

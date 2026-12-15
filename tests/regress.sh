@@ -50,6 +50,29 @@ same "lookahead sees earlier group" "printf 'abcabc\nabcx\n' | $G -P '(abc)(?=\\
 same "lookahead capture used after" "printf 'abab\nabcd\n' | $G -P '(?=(ab))\\1\\1'" "printf 'abab\nabcd\n' | rg -P '(?=(ab))\\1\\1'"
 same "-o empty matches over utf-8" "printf 'é1é\n' | $G -o '[0-9]*'" "printf 'é1é\n' | rg -o '[0-9]*'"
 
+for offset in 65535 65536 65537; do
+    { printf 'copy_to\n'; head -c "$((offset - 8))" /dev/zero | tr '\000' x; printf '\000\ncopy_from\n'; } > cutoff
+    want=1
+    if [ "$offset" = 65535 ]; then want=0; fi
+    same "binary cutoff at $offset" "$G 'copy_to|copy_from' cutoff | wc -l" "echo $want"
+    same "first hit after cutoff at $offset" "$G 'copy_from|copy_other' cutoff; echo \$?" "echo 1"
+    same "text mode at $offset" "$G -ac 'copy_to|copy_from' cutoff" "echo 2"
+done
+
+mkdir folded
+printf 'Kmem_cache\nſpin_locK\n' > folded/a
+printf 'KMEM_CACHE\nspin_lock\n' > folded/b
+$G index folded >/dev/null 2>&1 || exit 1
+same "indexed folded alternatives" "$G -in 'kmem_cache|spin_lock' folded | sort" "rg -in 'kmem_cache|spin_lock' folded | sort"
+
+same "continued word boundary" "printf 'foofoo foo\n' | $G -r '<\$1>' '\\b(foo)'" "printf '<foo>foo <foo>\n'"
+same "continued non-boundary" "printf 'afoofoo\n' | $G -o '\\Bfoo'" "printf 'foo\nfoo\n'"
+same "continued line anchor" "printf 'aaa\n' | $G -o '^a'" "printf 'a\n'"
+same "alternation follows branch order" "printf 'abc\n' | $G -o 'a|abc'" "printf 'a\n'"
+same "raw bytes around literal" "printf '\\377abc\\000abc\n' | $G -a -o abc" "printf 'abc\nabc\n'"
+printf 'start\n1234\n\nmiddle\n5678\nend' > skipped.txt
+same "preserve skipped text and missing newline" "$G replace '[0-9]{4}' X skipped.txt >/dev/null && cat skipped.txt" "printf 'start\nX\n\nmiddle\nX\nend'"
+
 cd /; rm -rf "$W"
 [ $fail = 0 ] && echo ALL PASS
 exit $fail

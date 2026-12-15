@@ -152,15 +152,33 @@ fn to_query(i: Info) -> Query {
 }
 
 fn exact_query(set: &Set) -> Query {
-    let mut alts = Vec::with_capacity(set.len());
+    let mut branches = Vec::with_capacity(set.len());
     for s in set {
         if s.len() < 3 {
             return Query::All;
         }
-        let tris: BTreeSet<u32> = s.windows(3).map(trigram).collect();
-        alts.push(Query::And(tris.into_iter().map(Query::Tri).collect()));
+        branches.push(s.windows(3).map(trigram).collect::<BTreeSet<_>>());
     }
-    Query::Or(alts)
+    let and = |ts: BTreeSet<u32>| Query::And(ts.into_iter().map(Query::Tri).collect());
+    if branches.len() == 1 {
+        return and(branches.pop().unwrap());
+    }
+    let mut common = branches.first().cloned().unwrap_or_default();
+    for ts in branches.iter().skip(1) {
+        common.retain(|t| ts.contains(t));
+    }
+    if common.is_empty() {
+        return Query::Or(branches.into_iter().map(and).collect());
+    }
+    let mut alts = Vec::new();
+    for mut ts in branches {
+        ts.retain(|t| !common.contains(t));
+        if ts.is_empty() {
+            return and(common);
+        }
+        alts.push(and(ts));
+    }
+    Query::And(vec![and(common), Query::Or(alts)])
 }
 
 fn simplify(q: Query) -> Query {
@@ -341,6 +359,13 @@ mod tests {
     #[test]
     fn alternation() {
         assert_eq!(p("foo|bar", false), r#"("bar" | "foo")"#);
+    }
+
+    #[test]
+    fn shared_trigrams() {
+        assert_eq!(p("abcd|abce", false), r#"("abc" ("bcd" | "bce"))"#);
+        assert_eq!(p("abc|abcd", false), p("abc", false));
+        assert_eq!(p("abc|ab", false), "*");
     }
 
     #[test]

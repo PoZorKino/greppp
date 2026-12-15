@@ -92,11 +92,10 @@ fn transcode(o: &Opts, raw: Data) -> Data {
 }
 
 fn binary_cut(o: &Opts, d: &[u8]) -> usize {
-    if o.text {
+    if o.text || d.len() <= CHUNK {
         return d.len();
     }
-    match memchr::memchr(0, d) {
-        Some(z) if z < CHUNK => 0,
+    match memchr::memchr(0, &d[CHUNK..]).map(|i| i + CHUNK) {
         Some(z) => memchr::memrchr(b'\n', &d[..z - z % CHUNK]).map(|i| i + 1).unwrap_or(0),
         None => d.len(),
     }
@@ -123,7 +122,7 @@ fn line_start(d: &[u8], at: usize) -> usize {
     memchr::memrchr(b'\n', &d[..at]).map(|i| i + 1).unwrap_or(0)
 }
 
-fn matched_lines(o: &Opts, re: &Regex, d: &[u8]) -> Vec<Hit> {
+fn matched_lines(o: &Opts, re: &Regex, d: &[u8], mut scan: Option<crate::engine::LineScan>, first: Option<usize>) -> Vec<Hit> {
     let mut out = Vec::new();
     let limit = o.max_count.unwrap_or(u64::MAX);
     if limit == 0 {
@@ -176,20 +175,18 @@ fn matched_lines(o: &Opts, re: &Regex, d: &[u8]) -> Vec<Hit> {
         }
         return out;
     }
-    if !o.invert && re.has_literal() {
-        let mut scan = re.lit_scan().unwrap();
-        let mut pos = 0;
-        while pos < d.len() {
-            let Some(i) = scan.next_at(d, pos) else { break };
+    if let Some(scan) = scan.as_mut() {
+        let mut candidate = first;
+        while let Some(i) = candidate.filter(|&i| i < d.len()) {
             let ls = line_start(d, i);
             let le = line_end(d, i);
-            if re.find_at(&d[ls..le], 0).is_some() {
+            if scan.matches_candidate(&d[ls..le]) {
                 out.push(Hit { start: ls, end: le });
                 if out.len() as u64 >= limit {
                     break;
                 }
             }
-            pos = le + 1;
+            candidate = scan.next_at(d, le + 1);
         }
         return out;
     }
@@ -200,7 +197,7 @@ fn matched_lines(o: &Opts, re: &Regex, d: &[u8]) -> Vec<Hit> {
         let hit = if re.has_literal() && re.find_literal(line, 0) == Some(usize::MAX) {
             false
         } else {
-            re.find_at(line, 0).is_some()
+            re.is_match(line)
         };
         if hit != o.invert {
             out.push(Hit { start: at, end: le });
@@ -285,19 +282,23 @@ impl Printer<'_> {
         }
     }
 
-    fn spans(&self, line: &[u8], eof: bool) -> Vec<(usize, usize, Vec<Option<usize>>)> {
-        let mut v = Vec::new();
-        if self.o.invert {
-            return v;
-        }
+    fn spans(&mut self, line: &[u8], eof: bool, mut emit: impl FnMut(&mut Self, usize, usize, &[Option<usize>])) {
+        if self.o.invert { return; }
         let mut pos = 0;
         let mut last_end: Option<usize> = None;
-        let mut caps = vec![None; self.re.slots()];
+        let mut span = [None; 2];
+        let mut groups;
+        let caps = if self.o.replace.is_some() {
+            groups = vec![None; self.re.slots()];
+            &mut groups[..]
+        } else {
+            &mut span[..]
+        };
         while pos <= line.len() {
             for c in caps.iter_mut() {
                 *c = None;
             }
-            if !self.re.captures_at_any(line, pos, &mut caps) {
+            if !self.re.captures_at_any(line, pos, caps) {
                 break;
             }
             let (s, e) = (caps[0].unwrap(), caps[1].unwrap());
@@ -308,11 +309,10 @@ impl Printer<'_> {
                 pos = s + 1;
                 continue;
             }
-            v.push((s, e, caps.clone()));
+            emit(self, s, e, caps);
             last_end = Some(e);
             pos = if e > s { e } else { e + 1 };
         }
-        v
     }
 
     fn piece(&mut self, line: &[u8], s: usize, e: usize, caps: &[Option<usize>]) {
@@ -403,21 +403,21 @@ impl Printer<'_> {
         }
         self.header();
         if is_match && self.o.only_matching && !self.o.invert {
-            for (s, e, caps) in self.spans(line, eof) {
-                self.prefix(lineno, b':');
-                self.piece(line, s, e, &caps);
-                self.out.push(b'\n');
-            }
+            self.spans(line, eof, |this, s, e, caps| {
+                this.prefix(lineno, b':');
+                this.piece(line, s, e, caps);
+                this.out.push(b'\n');
+            });
             return;
         }
         self.prefix(lineno, if is_match { b':' } else { b'-' });
         if is_match && (self.o.color || self.o.replace.is_some()) && !self.o.invert {
             let mut at = 0;
-            for (s, e, caps) in self.spans(line, eof) {
-                self.out.extend_from_slice(&line[at..s]);
-                self.piece(line, s, e, &caps);
+            self.spans(line, eof, |this, s, e, caps| {
+                this.out.extend_from_slice(&line[at..s]);
+                this.piece(line, s, e, caps);
                 at = e;
-            }
+            });
             self.out.extend_from_slice(&line[at..]);
         } else {
             self.out.extend_from_slice(line);
@@ -439,14 +439,16 @@ impl Printer<'_> {
         json_str(o, &l);
         o.extend_from_slice(format!("}},\"line_number\":{lineno},\"absolute_offset\":{off},\"submatches\":[").as_bytes());
         if is_match {
-            for (k, (s, e, _)) in self.spans(line, false).into_iter().enumerate() {
+            let mut k = 0;
+            self.spans(line, false, |_, s, e, _| {
                 if k > 0 {
                     o.push(b',');
                 }
                 o.extend_from_slice(b"{\"match\":{\"text\":");
                 json_str(o, &line[s..e]);
                 o.extend_from_slice(format!("}},\"start\":{s},\"end\":{e}}}").as_bytes());
-            }
+                k += 1;
+            });
         }
         o.extend_from_slice(b"]}}\n");
         self.out.extend_from_slice(o);
@@ -459,8 +461,26 @@ pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8
         lo.multiline = false;
         return search(&lo, re, data, path);
     }
+    if !o.text && memchr::memchr(0, &data[..data.len().min(CHUNK)]).is_some() {
+        return (Vec::new(), false);
+    }
+    let mut scan = if o.multiline || o.invert { None } else { re.line_scan(data) };
+    let first = match &mut scan {
+        Some(s) => match s.next_at(data, 0) {
+            Some(i) => Some(i),
+            None => return (Vec::new(), false),
+        },
+        None => None,
+    };
     let d = &data[..binary_cut(o, data)];
-    let hits = if o.quiet { matched_lines(&Opts { max_count: Some(1), ..clone_opts(o) }, re, d) } else { matched_lines(o, re, d) };
+    let quiet;
+    let options = if o.quiet {
+        quiet = Opts { max_count: Some(1), ..clone_opts(o) };
+        &quiet
+    } else {
+        o
+    };
+    let hits = matched_lines(options, re, d, scan, first);
     let hit = !hits.is_empty();
     if o.quiet || !hit && !o.json {
         return (Vec::new(), hit);

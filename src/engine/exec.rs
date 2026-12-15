@@ -1,6 +1,7 @@
 use super::class::{self, Ranges};
 use super::{Look, Node};
 use std::cell::RefCell;
+use std::sync::Arc;
 
 const MAX_INSTS: usize = 200_000;
 const MEMO_BITS: usize = 1 << 29;
@@ -9,7 +10,7 @@ const STEP_LIMIT: u64 = 200_000_000;
 pub enum Inst {
     Byte(u8),
     ByteCi(u8),
-    Class { ascii: [u64; 2], ranges: Box<[(u32, u32)]> },
+    Class { ascii: [u64; 2], ranges: Arc<[(u32, u32)]> },
     Any { nl: bool },
     Split(usize, usize),
     Jmp(usize),
@@ -21,20 +22,32 @@ pub enum Inst {
 }
 
 pub struct Prog {
+    pub(super) cache_id: u64,
+    pub(super) runs: Option<Box<super::runs::Program>>,
     pub insts: Vec<Inst>,
     pub subs: Vec<Prog>,
     pub memo: bool,
     pub slots: usize,
-    pub first: Option<Box<[bool; 256]>>,
+    pub(super) first: Option<Box<[bool; 256]>>,
+    retry: Option<Box<[bool; 256]>>,
+    delimiter: Option<u8>,
+    prefix: Option<memchr::memmem::Finder<'static>>,
 }
 
-struct C {
+impl Prog {
+    pub(super) fn has_prefix(&self) -> bool {
+        self.prefix.is_some()
+    }
+}
+
+struct C<'a> {
+    classes: Vec<(&'a Ranges, usize)>,
     insts: Vec<Inst>,
     subs: Vec<Prog>,
     line: bool,
 }
 
-fn class_inst(r: &Ranges) -> Inst {
+pub(super) fn class_inst(r: &Ranges) -> Inst {
     let mut ascii = [0u64; 2];
     let mut rest = Vec::new();
     for &(a, b) in r {
@@ -47,7 +60,7 @@ fn class_inst(r: &Ranges) -> Inst {
             rest.push((lo, b));
         }
     }
-    Inst::Class { ascii, ranges: rest.into_boxed_slice() }
+    Inst::Class { ascii, ranges: rest.into() }
 }
 
 fn max_len(n: &Node) -> Option<usize> {
@@ -55,14 +68,14 @@ fn max_len(n: &Node) -> Option<usize> {
         Node::Empty | Node::Look(_) | Node::Around { .. } => 0,
         Node::Lit { .. } | Node::Class(_) | Node::Any { .. } => 4,
         Node::Group { node, .. } => max_len(node)?,
-        Node::Concat(v) => v.iter().map(max_len).sum::<Option<usize>>()?,
+        Node::Concat(v) => v.iter().try_fold(0usize, |n, x| n.checked_add(max_len(x)?))?,
         Node::Alt(v) => v.iter().map(max_len).collect::<Option<Vec<_>>>()?.into_iter().max().unwrap_or(0),
-        Node::Repeat { node, max, .. } => max_len(node)? * (*max)? as usize,
+        Node::Repeat { node, max, .. } => max_len(node)?.checked_mul((*max)? as usize)?,
         Node::Backref { .. } => return None,
     })
 }
 
-impl C {
+impl<'a> C<'a> {
     fn push(&mut self, i: Inst) -> Result<usize, String> {
         if self.insts.len() >= MAX_INSTS {
             return Err("regex is too big".into());
@@ -71,7 +84,7 @@ impl C {
         Ok(self.insts.len() - 1)
     }
 
-    fn emit(&mut self, n: &Node) -> Result<(), String> {
+    fn emit(&mut self, n: &'a Node) -> Result<(), String> {
         match n {
             Node::Empty => {}
             Node::Lit { c, ci } => {
@@ -91,8 +104,19 @@ impl C {
                 }
             }
             Node::Class(r) => {
-                let r = if self.line { class::difference(r, &vec![(10, 10)]) } else { r.clone() };
-                self.push(class_inst(&r))?;
+                if let Some(&(_, pc)) = self.classes.iter().rev().find(|(old, _)| std::ptr::eq(*old, r)) {
+                    let Inst::Class { ascii, ranges } = &self.insts[pc] else { unreachable!() };
+                    self.push(Inst::Class { ascii: *ascii, ranges: ranges.clone() })?;
+                } else {
+                    let inst = if self.line && class::contains(r, 10) {
+                        class_inst(&class::difference(r, &vec![(10, 10)]))
+                    } else {
+                        class_inst(r)
+                    };
+                    let pc = self.push(inst)?;
+                    if self.classes.len() == 16 { self.classes.remove(0); }
+                    self.classes.push((r, pc));
+                }
             }
             Node::Any { nl } => {
                 self.push(Inst::Any { nl: *nl && !self.line })?;
@@ -134,7 +158,9 @@ impl C {
             }
             Node::Repeat { node, min, max, greedy } => {
                 for _ in 0..*min {
+                    let before = self.insts.len();
                     self.emit(node)?;
+                    if before == self.insts.len() { return Ok(()); }
                 }
                 match max {
                     None => {
@@ -161,11 +187,11 @@ impl C {
                 self.push(Inst::Backref { group: *group, ci: *ci })?;
             }
             Node::Around { node, ahead, negate } => {
-                let mut c = C { insts: Vec::new(), subs: Vec::new(), line: self.line };
+                let mut c = C { classes: Vec::new(), insts: Vec::new(), subs: Vec::new(), line: self.line };
                 c.emit(node)?;
                 c.insts.push(Inst::Match);
                 let memo = !uses_caps(&c.insts, &c.subs);
-                let sub = Prog { insts: c.insts, subs: c.subs, memo, slots: 2, first: None };
+                let sub = Prog { cache_id: 0, runs: None, insts: c.insts, subs: c.subs, memo, slots: 2, first: None, retry: None, delimiter: None, prefix: None };
                 self.subs.push(sub);
                 let back = if *ahead { None } else { max_len(node) };
                 self.push(Inst::Around { sub: self.subs.len() - 1, ahead: *ahead, negate: *negate, back })?;
@@ -179,7 +205,37 @@ fn uses_caps(insts: &[Inst], subs: &[Prog]) -> bool {
     insts.iter().any(|i| matches!(i, Inst::Backref { .. } | Inst::Around { .. })) || subs.iter().any(|p| uses_caps(&p.insts, &p.subs))
 }
 
-fn first_bytes(insts: &[Inst]) -> Option<Box<[bool; 256]>> {
+fn run_delimiter(node: &Node) -> Option<u8> {
+    let Node::Concat(nodes) = node else { return None };
+    let [mut_first, second, ..] = nodes.as_slice() else { return None };
+    let mut first = mut_first;
+    while let Node::Group { node, .. } = first { first = node; }
+    let Node::Repeat { node, min: 1, max: None, .. } = first else { return None };
+    let Node::Class(ranges) = node.as_ref() else { return None };
+    if ranges.iter().any(|&(_, hi)| hi >= 128) { return None; }
+    let delimiter = match second {
+        Node::Lit { c, ci: false } if c.is_ascii() => *c as u8,
+        Node::Class(r) => {
+            let &[(a, b)] = r.as_slice() else { return None };
+            if a != b || b >= 128 { return None; }
+            a as u8
+        }
+        _ => return None,
+    };
+    (!class::contains(ranges, delimiter as u32)).then_some(delimiter)
+}
+
+fn run_start(h: &[u8], cursor: &mut usize, delim: u8, first: &[bool; 256]) -> Option<usize> {
+    loop {
+        let end = *cursor + memchr::memchr(delim, &h[*cursor..])?;
+        let mut i = end;
+        while i > *cursor && first[h[i-1] as usize] { i -= 1; }
+        *cursor = end + 1;
+        if i != end { return Some(i); }
+    }
+}
+
+fn first_bytes(insts: &[Inst], interior: bool) -> Option<Box<[bool; 256]>> {
     let mut set = Box::new([false; 256]);
     let mut seen = vec![false; insts.len()];
     let mut stack = vec![0usize];
@@ -214,6 +270,7 @@ fn first_bytes(insts: &[Inst]) -> Option<Box<[bool; 256]>> {
                 stack.push(*b);
             }
             Inst::Jmp(a) => stack.push(*a),
+            Inst::Look(Look::StartLine | Look::StartText) if interior => {}
             Inst::Save(_) | Inst::Look(_) | Inst::Around { .. } => stack.push(pc + 1),
             Inst::Backref { .. } | Inst::Match => return None,
         }
@@ -230,14 +287,24 @@ fn lead(c: u32) -> u8 {
 }
 
 pub fn compile(n: &Node, groups: usize, line: bool) -> Result<Prog, String> {
-    let mut c = C { insts: Vec::new(), subs: Vec::new(), line };
+    let mut c = C { classes: Vec::new(), insts: Vec::new(), subs: Vec::new(), line };
     c.push(Inst::Save(0))?;
     c.emit(n)?;
     c.push(Inst::Save(1))?;
     c.push(Inst::Match)?;
-    let first = first_bytes(&c.insts);
+    let first = first_bytes(&c.insts, false);
+    let retry = if c.insts.iter().any(|i| matches!(i, Inst::Look(Look::StartLine | Look::StartText))) {
+        first_bytes(&c.insts, true)
+    } else {
+        None
+    };
     let memo = !uses_caps(&c.insts, &c.subs);
-    Ok(Prog { insts: c.insts, subs: c.subs, memo, slots: (groups + 1) * 2, first })
+    let bytes: Vec<u8> = c.insts[1..].iter().map_while(|i| match i {
+        Inst::Byte(b) => Some(*b),
+        _ => None,
+    }).collect();
+    let prefix = (bytes.len() >= 2).then(|| memchr::memmem::Finder::new(&bytes).into_owned());
+    Ok(Prog { cache_id: 0, runs: None, insts: c.insts, subs: c.subs, memo, slots: (groups + 1) * 2, first, retry, delimiter: memo.then(|| run_delimiter(n)).flatten(), prefix })
 }
 
 #[inline]
@@ -271,7 +338,7 @@ pub fn decode(h: &[u8], i: usize) -> Option<(u32, usize)> {
     ok.then_some((c, len))
 }
 
-fn prev_char(h: &[u8], i: usize) -> Option<u32> {
+pub(super) fn prev_char(h: &[u8], i: usize) -> Option<u32> {
     if i == 0 {
         return None;
     }
@@ -301,7 +368,7 @@ fn is_word_before(h: &[u8], i: usize) -> bool {
     prev_char(h, i).map(class::is_word_char).unwrap_or(false)
 }
 
-fn look(l: Look, h: &[u8], i: usize) -> bool {
+pub(super) fn look(l: Look, h: &[u8], i: usize) -> bool {
     match l {
         Look::StartLine => i == 0 || h[i - 1] == b'\n',
         Look::EndLine => i == h.len() || h[i] == b'\n',
@@ -335,6 +402,8 @@ thread_local! {
 fn with_scratch<T>(f: impl FnOnce(&mut Scratch) -> T) -> T {
     let mut s = SCRATCH.with(|p| p.borrow_mut().pop()).unwrap_or_default();
     let r = f(&mut s);
+    if s.stack.capacity() > 32768 { s.stack = Vec::new(); }
+    if s.visited.capacity() > 131072 { s.visited = Vec::new(); }
     SCRATCH.with(|p| p.borrow_mut().push(s));
     r
 }
@@ -343,19 +412,20 @@ struct Run<'a> {
     prog: &'a Prog,
     hay: &'a [u8],
     base: usize,
-    width: usize,
+    restart: bool,
+    bounded: bool,
     memo: bool,
     must_end: Option<usize>,
     steps: u64,
 }
 
 impl Run<'_> {
-    fn attempt(&mut self, s: usize, sc: &mut Scratch) -> bool {
+    fn attempt<const BOOLEAN: bool>(&mut self, pc: usize, s: usize, sc: &mut Scratch) -> bool {
         let insts = &self.prog.insts;
         let h = self.hay;
         sc.stack.clear();
-        sc.stack.push(Job::Go(0, s));
-        while let Some(job) = sc.stack.pop() {
+        let mut next = Some(Job::Go(pc, s));
+        while let Some(job) = next.take().or_else(|| sc.stack.pop()) {
             let (mut pc, mut pos) = match job {
                 Job::Restore(slot, old) => {
                     sc.caps[slot] = old;
@@ -365,8 +435,15 @@ impl Run<'_> {
             };
             loop {
                 if self.memo {
-                    let k = pc * self.width + (pos - self.base);
+                    let k = (pos - self.base).saturating_mul(insts.len()).saturating_add(pc);
+                    if self.bounded && (k >= 1 << 25 || sc.stack.len() >= 65536) {
+                        self.restart = true;
+                        return false;
+                    }
                     let (w, bit) = (k >> 6, 1u64 << (k & 63));
+                    if w >= sc.visited.len() {
+                        sc.visited.resize((w + 1).next_multiple_of(16), 0);
+                    }
                     if sc.visited[w] & bit != 0 {
                         break;
                     }
@@ -422,12 +499,15 @@ impl Run<'_> {
                         _ => break,
                     },
                     Inst::Split(a, b) => {
+                        if BOOLEAN && (*a == insts.len() - 2 || *b == insts.len() - 2) {
+                            return true;
+                        }
                         sc.stack.push(Job::Go(*b, pos));
                         pc = *a;
                     }
                     Inst::Jmp(a) => pc = *a,
                     Inst::Save(slot) => {
-                        if *slot < sc.caps.len() {
+                        if !BOOLEAN && *slot < sc.caps.len() {
                             sc.stack.push(Job::Restore(*slot, sc.caps[*slot]));
                             sc.caps[*slot] = Some(pos);
                         }
@@ -493,13 +573,13 @@ fn sub_match(prog: &Prog, h: &[u8], s: usize, must_end: Option<usize>, caps: &[O
     let mut sc = Scratch::default();
     sc.caps = caps.to_vec();
     let width = h.len() - s + 1;
-    let bits = width * prog.insts.len();
+    let bits = width.saturating_mul(prog.insts.len());
     let memo = prog.memo && bits <= MEMO_BITS;
     if memo {
         sc.visited = vec![0; bits.div_ceil(64)];
     }
-    let mut run = Run { prog, hay: h, base: s, width, memo, must_end, steps: 0 };
-    run.attempt(s, &mut sc).then_some(sc.caps)
+    let mut run = Run { prog, hay: h, base: s, restart: false, bounded: false, memo, must_end, steps: 0 };
+    run.attempt::<false>(0, s, &mut sc).then_some(sc.caps)
 }
 
 pub fn search(prog: &Prog, hay: &[u8], start: usize, out: &mut [Option<usize>]) -> bool {
@@ -507,47 +587,139 @@ pub fn search(prog: &Prog, hay: &[u8], start: usize, out: &mut [Option<usize>]) 
 }
 
 pub fn search_mode(prog: &Prog, hay: &[u8], start: usize, out: &mut [Option<usize>], boundary: bool) -> bool {
+    execute::<false>(prog, hay, start, out, boundary)
+}
+
+pub fn is_match(prog: &Prog, hay: &[u8]) -> bool {
+    if let Some(runs) = &prog.runs {
+        if let Some(hit) = runs.is_match(hay) { return hit; }
+    }
+    if let Some(hit) = super::lazy::is_match(prog, hay) { return hit; }
+    if prog.memo {
+        execute::<true>(prog, hay, 0, &mut [], true)
+    } else {
+        search(prog, hay, 0, &mut [])
+    }
+}
+
+fn execute<const BOOLEAN: bool>(prog: &Prog, hay: &[u8], start: usize, out: &mut [Option<usize>], boundary: bool) -> bool {
     if start > hay.len() {
         return false;
     }
-    with_scratch(|sc| {
-        let n = out.len().max(prog.slots);
-        sc.caps.clear();
-        sc.caps.resize(n, None);
-        let width = hay.len() - start + 1;
-        let bits = width * prog.insts.len();
-        let memo = prog.memo && bits <= MEMO_BITS;
-        if memo {
-            let words = bits.div_ceil(64);
-            sc.visited.clear();
-            sc.visited.resize(words, 0);
-        }
-        let mut run = Run { prog, hay, base: start, width, memo, must_end: None, steps: 0 };
-        let mut s = start;
+    let skip = prog.prefix.as_ref().map_or(0, |p| p.needle().len());
+    let mut start = start;
+    while boundary && start > 0 && start < hay.len() && hay[start] & 0xC0 == 0x80 && hay[start - 1] >= 0x80 {
+        start += 1;
+    }
+    let mut cursor = start;
+    let locator = prog.delimiter.zip(prog.first.as_deref());
+    let first = if let Some((d, set)) = locator {
+        let Some(i) = run_start(hay, &mut cursor, d, set) else { return false };
+        i
+    } else if let Some(prefix) = &prog.prefix {
+        let Some(i) = prefix.find(&hay[start..]) else { return false };
+        start + i
+    } else if let Some(fb) = &prog.first {
+        let Some(i) = hay[start..].iter().position(|&b| fb[b as usize]) else { return false };
+        start + i
+    } else {
+        start
+    };
+    if BOOLEAN && skip + 3 == prog.insts.len() {
+        return true;
+    }
+    if BOOLEAN && prog.memo && skip != 0 && matches!(prog.insts[1 + skip], Inst::Class { .. } | Inst::Split(..)) {
+        let mut fuel = 48;
+        let mut pos = first;
         loop {
-            while boundary && s < hay.len() && s > 0 && hay[s] & 0xC0 == 0x80 && hay[s - 1] >= 0x80 {
-                s += 1;
+            match super::packed::confirm(&prog.insts, hay, 1 + skip, pos + skip, &mut fuel) {
+                Some(true) => return true,
+                None => break,
+                Some(false) => {}
             }
-            if let Some(fb) = &prog.first {
-                while s < hay.len() && !fb[hay[s] as usize] {
-                    s += 1;
+            let Some(delta) = prog.prefix.as_ref().unwrap().find(&hay[pos+1..]) else { return false };
+            pos += delta + 1;
+        }
+    }
+    with_scratch(|sc| {
+        if !BOOLEAN {
+            sc.caps.clear();
+            sc.caps.resize(if prog.memo { out.len() } else { prog.slots.max(out.len()) }, None);
+        }
+        let base = first + skip;
+        sc.visited.clear();
+        let mut run = Run {
+            prog, hay, base, restart: false, bounded: true, memo: prog.memo, must_end: None, steps: 0,
+        };
+        let retry = prog.retry.as_ref().filter(|_| memchr::memchr(b'\n', hay).is_none())
+            .or(prog.first.as_ref());
+        let mut s = first;
+        loop {
+            if !BOOLEAN && !sc.caps.is_empty() {
+                sc.caps[0] = Some(s);
+            }
+            if run.attempt::<BOOLEAN>(1 + skip, s + skip, sc) {
+                if !BOOLEAN {
+                    out.copy_from_slice(&sc.caps[..out.len()]);
                 }
-                if s >= hay.len() {
-                    return false;
-                }
-            }
-            for c in sc.caps.iter_mut() {
-                *c = None;
-            }
-            if run.attempt(s, sc) {
-                let k = out.len().min(sc.caps.len());
-                out[..k].copy_from_slice(&sc.caps[..k]);
                 return true;
+            }
+            if run.restart {
+                sc.stack.clear();
+                return super::pike::search(prog, hay, first, out, boundary);
             }
             if s >= hay.len() {
                 return false;
             }
             s += 1;
+            if let Some((d, set)) = locator {
+                let Some(i) = run_start(hay, &mut cursor, d, set) else { return false };
+                s = i;
+            } else if let Some(prefix) = &prog.prefix {
+                let Some(i) = prefix.find(&hay[s..]) else { return false };
+                s += i;
+            } else if let Some(fb) = retry {
+                let Some(i) = hay[s..].iter().position(|&b| fb[b as usize]) else { return false };
+                s += i;
+            } else if boundary {
+                while s < hay.len() && hay[s] & 0xC0 == 0x80 && hay[s - 1] >= 0x80 {
+                    s += 1;
+                }
+            }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::engine::{Regex, Flags};
+
+    #[test]
+    fn repeated_classes_share_ranges() {
+        let r = Regex::new(r"\w{1000}", Flags::default()).unwrap();
+        let first = &r.prog.insts[1];
+        let last = &r.prog.insts[1000];
+        if let (super::Inst::Class { ranges: a, .. }, super::Inst::Class { ranges: b, .. }) = (first, last) {
+            assert!(std::sync::Arc::ptr_eq(a, b));
+        } else { panic!("expected class instructions"); }
+        assert!(r.is_match("π".repeat(1000).as_bytes()));
+        assert!(Regex::new("(?:(?:(?:){1000}){1000}){1000}", Flags::default()).unwrap().is_match(b""));
+    }
+
+    #[test]
+    fn disjoint_delimiters_keep_leftmost_captures() {
+        let r = Regex::new("([a-z]+)=([0-9]+)", Flags::default()).unwrap();
+        let mut caps = [None; 6];
+        let hay = b"==bad=x good=123";
+        for start in 0..12 {
+            assert!(r.captures_at(hay, start, &mut caps));
+            let s = start.max(8);
+            assert_eq!(caps, [s, 16, s, 12, 13, 16].map(Some));
+        }
+        assert!(!r.captures_at(hay, 12, &mut caps));
+        for p in ["[a-z]+a", "[a-z]{1,3}=", "([a-z])+=x", "[a-z]+(?=x)"] {
+            let r = Regex::new(p, Flags { pcre: true, ..Flags::default() }).unwrap();
+            assert!(r.prog.delimiter.is_none());
+        }
+    }
 }

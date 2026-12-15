@@ -1,5 +1,17 @@
 pub mod class;
+mod dfa;
 mod exec;
+mod precheck;
+mod pike;
+mod lazy;
+mod packed;
+mod scalar;
+#[cfg(target_arch = "x86_64")]
+mod sequence;
+mod pivot;
+mod reverse;
+mod delimited;
+mod runs;
 pub mod parse;
 mod tables;
 
@@ -44,39 +56,328 @@ pub struct Flags {
 
 pub struct Regex {
     pub multiline: bool,
+    min_bytes: usize,
     pub(crate) prog: exec::Prog,
     pub groups: usize,
     names: HashMap<String, usize>,
     pub ast: Node,
     literal: Option<Vec<Literal>>,
+    exact_literal: bool,
+    shared_prefix: Option<memchr::memmem::Finder<'static>>,
+    folded: Option<Folded>,
+    ascii_run: Option<AsciiRun>,
+    dfa: Option<dfa::Dfa>,
+    edges: Option<LineEdges>,
+    special: Option<Special>,
+    precheck: precheck::Precheck,
+}
+
+enum Special {
+    Alternating(Box<runs::Alternating>),
+    WordPrefix(memchr::memmem::Finder<'static>),
+    #[cfg(target_arch = "x86_64")]
+    Sequence(Box<sequence::Sequence>),
+    Reverse(Box<reverse::Reverse>),
+    Packed(Box<packed::Packed>),
+    Scalar(scalar::Run),
+    Pivot(Box<pivot::Pivot>),
+    Delimited(Box<delimited::Delimited>),
+    Required(u8, u8),
+    Suffix(precheck::Suffix),
+}
+
+fn sequence(node: &Node) -> Option<Special> {
+    #[cfg(target_arch = "x86_64")]
+    { sequence::Sequence::compile(node).map(Special::Sequence) }
+    #[cfg(not(target_arch = "x86_64"))]
+    { let _ = node; None }
+}
+
+fn word_prefix(prog: &exec::Prog) -> Option<Special> {
+    use exec::Inst;
+    if !prog.memo || !matches!(prog.insts.get(1), Some(Inst::Look(Look::Word))) { return None; }
+    let bytes: Vec<u8> = prog.insts[2..].iter().map_while(|inst| match inst {
+        Inst::Byte(b) => Some(*b),
+        _ => None,
+    }).collect();
+    (bytes.len() >= 3).then(|| Special::WordPrefix(memchr::memmem::Finder::new(&bytes).into_owned()))
+}
+
+fn required_pair(n: &Node) -> Option<Special> {
+    match n {
+        Node::Concat(ns) => ns.iter().rev().find_map(required_pair),
+        Node::Group { node, .. } | Node::Repeat { node, min: 1.., .. } => required_pair(node),
+        Node::Class(r) => match r.as_slice() {
+            &[(a,b)] if b < 128 && b == a+1 => Some(Special::Required(a as u8,b as u8)),
+            &[(a,b),(c,d)] if d < 128 && a == b && c == d => Some(Special::Required(a as u8,c as u8)),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 #[derive(Clone)]
 struct Literal {
+    finder: Option<memchr::memmem::Finder<'static>>,
     bytes: Vec<u8>,
     ci: bool,
 }
 
-pub struct LitScan<'r> {
-    finders: Vec<(Option<memchr::memmem::Finder<'r>>, &'r [u8], bool)>,
-    next: Vec<Option<usize>>,
+struct AsciiRun {
+    low: u8,
+    width: u8,
+    len: usize,
 }
 
-impl LitScan<'_> {
-    pub fn next_at(&mut self, hay: &[u8], from: usize) -> Option<usize> {
-        let mut best: Option<usize> = None;
-        for (k, (f, bytes, ci)) in self.finders.iter().enumerate() {
-            let stale = match self.next[k] {
-                Some(p) => p != usize::MAX && p < from,
-                None => true,
+fn min_bytes(node: &Node) -> usize {
+    match node {
+        Node::Lit { c, ci: false } => c.len_utf8(),
+        Node::Lit { .. } | Node::Class(_) | Node::Any { .. } => 1,
+        Node::Group { node, .. } => min_bytes(node),
+        Node::Concat(v) => v.iter().map(min_bytes).fold(0, usize::saturating_add),
+        Node::Alt(v) => v.iter().map(min_bytes).min().unwrap_or(0),
+        Node::Repeat { node, min, .. } => min_bytes(node).saturating_mul(*min as usize),
+        _ => 0,
+    }
+}
+
+impl AsciiRun {
+    fn compile(n: &Node) -> Option<Self> {
+        let Node::Repeat { node, min, .. } = n else { return None };
+        let Node::Class(ranges) = node.as_ref() else { return None };
+        let &[(lo, hi)] = ranges.as_slice() else { return None };
+        if *min == 0 || hi >= 128 || (lo..=hi).contains(&10) {
+            return None;
+        }
+        Some(Self { low: lo as u8, width: (hi - lo) as u8, len: *min as usize })
+    }
+
+    fn find(&self, hay: &[u8], mut start: usize) -> Option<usize> {
+        if self.len == 1 {
+            let bytes = hay.get(start..)?;
+            #[cfg(target_arch = "x86_64")]
+            let bytes = {
+                use std::arch::x86_64::*;
+                let mut chunks = bytes.chunks_exact(16);
+                for chunk in &mut chunks {
+                    let mask = unsafe {
+                        let v = _mm_loadu_si128(chunk.as_ptr().cast());
+                        let offset = _mm_sub_epi8(v, _mm_set1_epi8(self.low as i8));
+                        let capped = _mm_min_epu8(offset, _mm_set1_epi8(self.width as i8));
+                        _mm_movemask_epi8(_mm_cmpeq_epi8(offset, capped))
+                    };
+                    if mask != 0 {
+                        return Some(start + mask.trailing_zeros() as usize);
+                    }
+                    start += 16;
+                }
+                chunks.remainder()
             };
-            if stale {
-                let found = if from > hay.len() {
-                    None
-                } else if let Some(f) = f {
-                    f.find(&hay[from..]).map(|i| i + from)
+            return bytes.iter().position(|b| b.wrapping_sub(self.low) <= self.width).map(|i| start + i);
+        }
+        let last = hay.len().checked_sub(self.len)?;
+        'window: while start <= last {
+            for i in (start..start + self.len).rev() {
+                if hay[i].wrapping_sub(self.low) > self.width {
+                    start = i + 1;
+                    continue 'window;
+                }
+            }
+            return Some(start);
+        }
+        None
+    }
+}
+
+fn exact_literal(n: &Node) -> bool {
+    match n {
+        Node::Lit { ci: false, .. } => true,
+        Node::Concat(v) => !v.is_empty() && v.iter().all(|n| matches!(n, Node::Lit { ci: false, .. })),
+        Node::Alt(v) => v.iter().all(exact_literal),
+        Node::Group { node, .. } => exact_literal(node),
+        _ => false,
+    }
+}
+
+fn shared_prefix(lits: &[Literal]) -> Option<memchr::memmem::Finder<'static>> {
+    if lits.len() < 2 || lits.iter().any(|l| l.ci || l.bytes.len() > 128) {
+        return None;
+    }
+    let mut prefix = lits[0].bytes.as_slice();
+    for lit in &lits[1..] {
+        let n = prefix.iter().zip(&lit.bytes).take_while(|(a, b)| a == b).count();
+        if n < 3 {
+            return None;
+        }
+        prefix = &prefix[..n];
+    }
+    Some(memchr::memmem::Finder::new(prefix).into_owned())
+}
+
+fn find_shared(prefix: &memchr::memmem::Finder<'_>, lits: &[Literal], hay: &[u8], from: usize) -> Option<usize> {
+    let mut at = from;
+    while let Some(i) = prefix.find(hay.get(at..)?) {
+        at += i;
+        if lits.iter().any(|l| hay[at..].starts_with(&l.bytes)) {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
+struct Folded {
+    bytes: Vec<u8>,
+    extra_at: Option<usize>,
+    extras: Vec<memchr::memmem::Finder<'static>>,
+}
+
+impl Folded {
+    fn compile(node: &Node) -> Option<Self> {
+        let nodes = match node {
+            Node::Concat(nodes) => nodes.as_slice(),
+            _ => std::slice::from_ref(node),
+        };
+        let mut bytes = Vec::new();
+        let mut extras = Vec::new();
+        let mut extra_at = None;
+        let mut ci = false;
+        for n in nodes {
+            match n {
+                Node::Lit { c, ci: fold } if c.is_ascii() && (*fold || !c.is_ascii_alphabetic()) => {
+                    bytes.push(c.to_ascii_lowercase() as u8);
+                    ci |= *fold;
+                }
+                Node::Class(ranges) => {
+                    let &[(upper, _), (lower, _), (extra, _)] = ranges.as_slice() else { return None };
+                    if lower >= 128 || extra < 128 || upper != (lower as u8).to_ascii_uppercase() as u32
+                        || ranges.iter().any(|(a, b)| a != b) {
+                        return None;
+                    }
+                    extra_at = if extras.is_empty() { Some(bytes.len()) } else { None };
+                    if !extras.contains(&extra) {
+                        if extras.len() >= 2 {
+                            return None;
+                        }
+                        extras.push(extra);
+                    }
+                    bytes.push(lower as u8);
+                    ci = true;
+                }
+                _ => return None,
+            }
+        }
+        if !ci {
+            return None;
+        }
+        let extras = extras.into_iter().map(|c| {
+            let mut buf = [0; 4];
+            let ch = char::from_u32(c).unwrap().encode_utf8(&mut buf);
+            memchr::memmem::Finder::new(ch.as_bytes()).into_owned()
+        }).collect();
+        Some(Self { bytes, extras, extra_at })
+    }
+
+    fn for_data(&self, data: &[u8]) -> Option<&[u8]> {
+        (self.extras.is_empty() || (data.len() <= 128 && data.is_ascii())
+            || !self.extras.iter().any(|f| f.find(data).is_some())).then_some(&self.bytes)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn folded_avx2(needle: &[u8], hay: &[u8], mut at: usize) -> Option<usize> {
+    use std::arch::x86_64::*;
+    let last = hay.len() - needle.len() - 31;
+    let fold = _mm256_set1_epi8(32);
+    let first = _mm256_set1_epi8((needle[0] | 32) as i8);
+    let end = _mm256_set1_epi8((needle[needle.len() - 1] | 32) as i8);
+    loop {
+        let p = hay.as_ptr().add(at);
+        let a = _mm256_loadu_si256(p.cast());
+        let b = _mm256_loadu_si256(p.add(needle.len() - 1).cast());
+        let l = _mm256_cmpeq_epi8(_mm256_or_si256(a, fold), first);
+        let r = _mm256_cmpeq_epi8(_mm256_or_si256(b, fold), end);
+        let mut hits = _mm256_movemask_epi8(_mm256_and_si256(l, r)) as u32;
+        while hits != 0 {
+            let i = at + hits.trailing_zeros() as usize;
+            if hay[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+                return Some(i);
+            }
+            hits &= hits - 1;
+        }
+        if at == last { return None; }
+        at = (at + 32).min(last);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn folded_find(needle: &[u8], hay: &[u8], mut at: usize) -> Option<usize> {
+    use std::arch::x86_64::*;
+    let last = hay.len().checked_sub(needle.len())?;
+    if at > last || needle.is_empty() { return None; }
+    if last - at < 15 { return find_lit(needle, true, hay, at); }
+    if last - at >= 63 && std::arch::is_x86_feature_detected!("avx2") {
+        return unsafe { folded_avx2(needle, hay, at) };
+    }
+    unsafe {
+        let lower = _mm_set1_epi8(32);
+        let first = _mm_set1_epi8((needle[0] | 32) as i8);
+        let end = _mm_set1_epi8((needle[needle.len() - 1] | 32) as i8);
+        loop {
+            let p = hay.as_ptr().add(at);
+            let a = _mm_loadu_si128(p.cast());
+            let b = _mm_loadu_si128(p.add(needle.len() - 1).cast());
+            let left = _mm_cmpeq_epi8(_mm_or_si128(a, lower), first);
+            let right = _mm_cmpeq_epi8(_mm_or_si128(b, lower), end);
+            let mut possible = _mm_movemask_epi8(_mm_and_si128(left, right)) as u32;
+            while possible != 0 {
+                let i = at + possible.trailing_zeros() as usize;
+                if hay[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+                    return Some(i);
+                }
+                possible &= possible - 1;
+            }
+            if at == last - 15 {
+                return None;
+            }
+            at = (at + 16).min(last - 15);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn folded_find(needle: &[u8], hay: &[u8], from: usize) -> Option<usize> {
+    find_lit(needle, true, hay, from)
+}
+
+pub struct LineScan<'r> {
+    re: &'r Regex,
+    folded: Option<&'r [u8]>,
+    next: [Option<usize>; MAX_LITERALS],
+}
+
+const MAX_LITERALS: usize = 8;
+
+impl LineScan<'_> {
+    pub fn next_at(&mut self, hay: &[u8], from: usize) -> Option<usize> {
+        if let Some(run) = &self.re.ascii_run {
+            return run.find(hay, from);
+        }
+        if let Some(bytes) = self.folded {
+            return folded_find(bytes, hay, from);
+        }
+        let lits = self.re.literal.as_ref()?;
+        if let Some(prefix) = &self.re.shared_prefix {
+            return find_shared(prefix, lits, hay, from);
+        }
+        let mut best: Option<usize> = None;
+        for (k, lit) in lits.iter().enumerate() {
+            if self.next[k].is_none_or(|p| p < from) {
+                let found = if let Some(f) = &lit.finder {
+                    f.find(hay.get(from..)?).map(|i| i + from)
                 } else {
-                    find_lit(bytes, *ci, hay, from)
+                    find_lit(&lit.bytes, lit.ci, hay, from)
                 };
                 self.next[k] = Some(found.unwrap_or(usize::MAX));
             }
@@ -86,6 +387,10 @@ impl LitScan<'_> {
             }
         }
         best
+    }
+
+    pub fn matches_candidate(&self, line: &[u8]) -> bool {
+        self.folded.is_some() || self.re.exact_literal || self.re.ascii_run.is_some() || self.re.is_match(line)
     }
 }
 
@@ -141,7 +446,7 @@ fn score(l: &Lits) -> usize {
 
 fn better(a: Option<Lits>, b: Option<Lits>) -> Option<Lits> {
     match (a, b) {
-        (Some(x), Some(y)) => Some(if score(&y) > score(&x) { y } else { x }),
+        (Some(x), Some(y)) => Some(if score(&y) >= score(&x) { y } else { x }),
         (x, None) => x,
         (None, y) => y,
     }
@@ -149,14 +454,14 @@ fn better(a: Option<Lits>, b: Option<Lits>) -> Option<Lits> {
 
 fn required(n: &Node) -> Option<Lits> {
     match n {
-        Node::Lit { c, ci } if !(*ci && !c.is_ascii()) => Some(vec![finish(Literal { bytes: lit_bytes(*c), ci: *ci })]),
+        Node::Lit { c, ci } if !(*ci && !c.is_ascii()) => Some(vec![finish(Literal { finder: None, bytes: lit_bytes(*c), ci: *ci })]),
         Node::Group { node, .. } => required(node),
         Node::Repeat { node, min, .. } if *min >= 1 => required(node),
         Node::Alt(branches) => {
             let mut all = Vec::new();
             for b in branches {
                 all.extend(required(b)?);
-                if all.len() > 8 {
+                if all.len() > MAX_LITERALS {
                     return None;
                 }
             }
@@ -168,7 +473,7 @@ fn required(n: &Node) -> Option<Lits> {
             for it in items {
                 match it {
                     Node::Lit { c, ci } if !(*ci && !c.is_ascii()) => {
-                        let r = run.get_or_insert(Literal { bytes: Vec::new(), ci: false });
+                        let r = run.get_or_insert(Literal { finder: None, bytes: Vec::new(), ci: false });
                         r.ci |= *ci;
                         r.bytes.extend_from_slice(&lit_bytes(*c));
                     }
@@ -182,6 +487,44 @@ fn required(n: &Node) -> Option<Lits> {
             better(best, run.map(|r| vec![finish(r)]))
         }
         _ => None,
+    }
+}
+
+struct LineEdges {
+    last: u128,
+    frame: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+impl LineEdges {
+    fn compile(node: &Node) -> Option<Self> {
+        let Node::Concat(nodes) = node else { return None };
+        let [body @ .., Node::Look(Look::EndLine | Look::EndText)] = nodes.as_slice() else { return None };
+        let mut last = body.last()?;
+        while let Node::Repeat { node, min: 1.., .. } = last { last = node; }
+        let last = match last {
+            Node::Lit { c, ci: false } if c.is_ascii() => 1u128 << (*c as u8),
+            Node::Class(r) if r.iter().all(|&(_, hi)| hi < 128) =>
+                (0..128).fold(0, |m, c| m | ((class::contains(r, c) as u128) << c)),
+            _ => return None,
+        };
+        let frame = (|| {
+            let [Node::Look(Look::StartLine | Look::StartText), inner @ ..] = body else { return None };
+            let dot = inner.iter().position(|n| matches!(n,
+                Node::Repeat { node, min: 0, max: None, .. } if matches!(node.as_ref(), Node::Any { .. })))?;
+            let bytes = |nodes: &[Node]| nodes.iter().map(|n| match n {
+                Node::Lit { c, ci: false } if c.is_ascii() => Some(*c as u8),
+                _ => None,
+            }).collect::<Option<Vec<_>>>();
+            Some((bytes(&inner[..dot])?, bytes(&inner[dot+1..])?))
+        })();
+        Some(Self { last, frame })
+    }
+
+    fn check(&self, h: &[u8]) -> Option<bool> {
+        if memchr::memchr(b'\n', h).is_some() { return None; }
+        if !h.last().is_some_and(|&b| b < 128 && self.last & (1 << b) != 0) { return Some(false); }
+        let (prefix, suffix) = self.frame.as_ref()?;
+        Some(h.starts_with(prefix) && h.ends_with(suffix) && std::str::from_utf8(h).is_ok())
     }
 }
 
@@ -204,10 +547,61 @@ impl Regex {
         } else {
             user.clone()
         };
-        let literal = required(&node).filter(|l| l.iter().all(|x| !x.bytes.is_empty()));
+        let mut literal = required(&node).filter(|l| l.iter().all(|x| !x.bytes.is_empty()));
+        for lit in literal.iter_mut().flatten().filter(|l| !l.ci) {
+            lit.finder = Some(memchr::memmem::Finder::new(&lit.bytes).into_owned());
+        }
+        let shared_prefix = literal.as_deref().and_then(shared_prefix);
+        let folded = Folded::compile(&node);
+        let exact_literal = exact_literal(&node);
+        let ascii_run = AsciiRun::compile(&node);
         let multiline = f.multiline && can_match_newline(&user);
-        let prog = exec::compile(&node, parsed.groups, !multiline)?;
-        Ok(Regex { multiline, prog, groups: parsed.groups, names: parsed.names, ast: user, literal })
+        let mut prog = exec::compile(&node, parsed.groups, !multiline)?;
+        let dfa = if !exact_literal && folded.is_none() && ascii_run.is_none() &&
+            (!prog.has_prefix() || prog.insts.iter().any(|i| matches!(i, exec::Inst::Look(_)))) {
+            dfa::Dfa::compile(&prog.insts, prog.first.as_deref())
+        } else {
+            None
+        };
+        if dfa.is_none() && !exact_literal && folded.is_none() && ascii_run.is_none() && prog.memo && !prog.has_prefix() {
+            prog.runs = runs::Program::compile(&node).map(Box::new);
+        }
+        if prog.memo && !prog.has_prefix() && lazy::eligible(&prog.insts)
+            && (dfa.is_none() || prog.first.as_ref().is_none_or(|set| set.iter().filter(|&&b| b).take(4).count() == 4)) {
+            prog.cache_id = lazy::id();
+        }
+        let precheck = precheck::Precheck::compile(&node, literal.as_deref(), prog.has_prefix(), dfa.is_some());
+        let cheap_pairs = matches!(precheck, precheck::Precheck::Pairs(..))
+            && (dfa.is_none() && !exact_literal || pattern.is_ascii()
+                && literal.as_ref().is_some_and(|ls| ls.iter().all(|l| l.ci)));
+        let special = if prog.runs.is_some() && literal.is_none() {
+            None
+        } else if let Some(prefix) = word_prefix(&prog) {
+            Some(prefix)
+        } else if let Some(d) = delimited::Delimited::compile(&node) {
+            Some(Special::Delimited(d))
+        } else if let Some(r) = reverse::Reverse::compile(&node, &prog, !multiline) {
+            Some(Special::Reverse(r))
+        } else if folded.as_ref().is_some_and(|f| f.extra_at == Some(0)) {
+            packed::Packed::compile(&prog, None, &node).map(Special::Packed)
+        } else if prog.runs.is_some() || ascii_run.is_some() || folded.is_some() {
+            None
+        } else if let Some(p) = pivot::Pivot::compile(&node, &prog) {
+            Some(Special::Pivot(Box::new(p)))
+        } else if let Some(run) = scalar::Run::compile(&node, &prog) {
+            Some(Special::Scalar(run))
+        } else if let Some(r) = runs::Alternating::compile(&node) {
+            Some(Special::Alternating(r))
+        } else if let Some(seq) = sequence(&node) {
+            Some(seq)
+        } else if let Some(s) = precheck::Suffix::compile(&node) {
+            Some(Special::Suffix(s))
+        } else if !cheap_pairs && !prog.has_prefix() && shared_prefix.is_none()
+            && (!exact_literal || literal.as_ref().is_some_and(|l| l.len() > 1)) {
+            packed::Packed::compile(&prog, if exact_literal { literal.as_deref() } else { None }, &node).map(Special::Packed)
+                .or_else(|| if literal.is_none() { required_pair(&node) } else { None })
+        } else { None };
+        Ok(Regex { special, edges: LineEdges::compile(&node), precheck, min_bytes: min_bytes(&node), dfa, multiline, prog, groups: parsed.groups, names: parsed.names, ast: user, literal, exact_literal, shared_prefix, folded, ascii_run })
     }
 
     pub fn group_index(&self, name: &str) -> Option<usize> {
@@ -236,7 +630,81 @@ impl Regex {
     }
 
     pub fn is_match(&self, hay: &[u8]) -> bool {
-        self.find_at(hay, 0).is_some()
+        if hay.len() < self.min_bytes {
+            return false;
+        }
+        if let Some(edges) = &self.edges {
+            if let Some(hit) = edges.check(hay) { return hit; }
+        }
+        if let Some(run) = &self.ascii_run {
+            return run.find(hay, 0).is_some();
+        }
+        if let Some(special) = &self.special {
+            let hit = match special {
+                Special::WordPrefix(f) => {
+                    let mut from = 0;
+                    let mut fuel = 96usize;
+                    let n = f.needle().len();
+                    loop {
+                        let Some(delta) = f.find(&hay[from..]) else { return false };
+                        let i = from+delta;
+                        if fuel == 0 { break None; }
+                        fuel -= 1;
+                        if exec::look(Look::Word, hay, i) {
+                            match packed::confirm(&self.prog.insts, hay, 2+n, i+n, &mut fuel) {
+                                Some(false) => {}
+                                other => break other,
+                            }
+                        }
+                        from = i+1;
+                    }
+                }
+                Special::Delimited(d) => d.search(hay),
+                Special::Alternating(r) => r.search(hay),
+                #[cfg(target_arch = "x86_64")]
+                Special::Sequence(seq) => seq.search(hay),
+                Special::Reverse(r) => r.search(hay),
+                Special::Pivot(p) => p.search(&self.prog, hay),
+                Special::Scalar(run) => return run.search(&self.prog, hay),
+                Special::Packed(p) => p.search(&self.prog, hay),
+                Special::Suffix(s) => (!s.allows(hay)).then_some(false),
+                Special::Required(a,b) => memchr::memchr2(*a,*b,hay).is_none().then_some(false),
+            };
+            if let Some(hit) = hit { return hit; }
+        }
+        if let Some(folded) = &self.folded {
+            if folded_find(&folded.bytes, hay, 0).is_some() { return true; }
+            if let Some(k) = folded.extra_at {
+                if hay.len() <= 128 && hay.is_ascii() { return false; }
+                let f = &folded.extras[0];
+                let tail = &folded.bytes[k+1..];
+                return f.find_iter(hay).any(|at| {
+                    let end = at + f.needle().len();
+                    at >= k && hay[at-k..at].eq_ignore_ascii_case(&folded.bytes[..k])
+                        && hay[end..].get(..tail.len()).is_some_and(|s| s.eq_ignore_ascii_case(tail))
+                });
+            }
+            if folded.for_data(hay).is_some() { return false; }
+        }
+        if self.exact_literal {
+            if let Some(lits) = &self.literal {
+                if let Some(prefix) = &self.shared_prefix {
+                    return find_shared(prefix, lits, hay, 0).is_some();
+                }
+                return lits.iter().any(|lit| lit.finder.as_ref().unwrap().find(hay).is_some());
+            }
+        }
+        if let Some(lits) = &self.literal {
+            if !self.precheck.allows(hay, lits) {
+                return false;
+            }
+        }
+        if let Some(dfa) = &self.dfa {
+            if let Some(hit) = dfa.is_match(hay) {
+                return hit;
+            }
+        }
+        exec::is_match(&self.prog, hay)
     }
 
     pub fn find_literal(&self, hay: &[u8], from: usize) -> Option<usize> {
@@ -244,14 +712,13 @@ impl Regex {
         Some(lits.iter().filter_map(|l| find_lit(&l.bytes, l.ci, hay, from)).min().unwrap_or(usize::MAX))
     }
 
-    pub fn lit_scan(&self) -> Option<LitScan<'_>> {
-        let lits = self.literal.as_ref()?;
-        let finders: Vec<_> = lits
-            .iter()
-            .map(|l| (if l.ci { None } else { Some(memchr::memmem::Finder::new(&l.bytes)) }, l.bytes.as_slice(), l.ci))
-            .collect();
-        let n = finders.len();
-        Some(LitScan { finders, next: vec![None; n] })
+    pub fn line_scan(&self, data: &[u8]) -> Option<LineScan<'_>> {
+        let folded = self.folded.as_ref().and_then(|f| f.for_data(data));
+        (self.literal.is_some() || self.ascii_run.is_some() || folded.is_some()).then_some(LineScan {
+            re: self,
+            folded,
+            next: [None; MAX_LITERALS],
+        })
     }
 
     pub fn has_literal(&self) -> bool {
@@ -338,4 +805,118 @@ pub fn find_lit(lit: &[u8], ci: bool, hay: &[u8], from: usize) -> Option<usize> 
         at = i + 1;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boolean_matches_full_vm() {
+        let patterns = [
+            r"^$", r"^a", r"a$", r"\Aab", r"ab\z", r"^\s*$", r"^\s*#\s*include",
+            r"(a|b)*c", r"(?:a?|b)*c", r"a+", r"a+$", r"ab+c", r"ab{2,3}",
+            r"(?:a|bc)$", r"ab|bc", r"[ab]+", r"[a-z]{2,5}", r"[a-z]{0,3}x",
+            r"\w+\(", r"[A-Z]{2,}_[A-Z]+", r"(?i)ks", r"(?i)k", r"\babc\b",
+            r"\s+.", r"a.*c", r"a.*?c", r"(?s)a.*c", r"(?m)^a.*$",
+            r"ab(?<=b)c", r"(a)b\1", r"(?=(ab))\1", r"ab(?!x)b",
+            r"(?:[ab]|c)*a[ab]{8}", r"[a-z_][a-z0-9_]*", r"^(a|b)+$",
+        ];
+        for p in patterns {
+            let re = Regex::new(p, Flags { pcre: true, ..Default::default() }).unwrap();
+            let check = |hay: &[u8]| {
+                assert_eq!(re.is_match(hay), re.find_at(hay, 0).is_some(), "{p} {hay:?}");
+            };
+            for hay in ["", " # include", "abc\nabc", "ABC_K", "Kſ", "é(", "ª", "aba", "ababc"] {
+                check(hay.as_bytes());
+            }
+            let alphabet = b"abc (\n\xff";
+            for mut n in 0..alphabet.len().pow(4) {
+                let mut hay = [0; 4];
+                for b in &mut hay {
+                    *b = alphabet[n % alphabet.len()];
+                    n /= alphabet.len();
+                }
+                check(&hay);
+            }
+        }
+    }
+
+    #[test]
+    fn ascii_run_lanes_and_tail() {
+        for pattern in ["[0-9]+", "[a-z]{1,3}", "[A-Z]{2,}", "[0-9]{10}"] {
+            let re = Regex::new(pattern, Flags::default()).unwrap();
+            let run = re.ascii_run.as_ref().unwrap();
+            for insert in 0..48 {
+                let mut hay = vec![0xff; 48];
+                hay[insert..].fill(run.low + run.width);
+                for start in 0..=hay.len() + 1 {
+                    assert_eq!(run.find(&hay, start), re.find_at(&hay, start).map(|m| m.0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_retry_preserves_capture_slots() {
+        let re = Regex::new(r"ab(x)?(abc)", Flags::default()).unwrap();
+        let mut caps = vec![None; re.slots()];
+        assert!(re.captures_at(b"abxababc", 0, &mut caps));
+        assert_eq!(caps, [Some(3), Some(8), None, None, Some(5), Some(8)]);
+    }
+
+    #[test]
+    fn range_and_folded_tails_agree_with_vm() {
+        for (pattern, ci, suffixes) in [
+            (r"[A-Z][a-z]+[A-Z]\w*", false, ["CamelCase", "AéB", "ZaZ", "Aa", "éCamelCase"]),
+            (r"[A-Z]+$", false, ["Z", "AZ", "éZ", "a", "K"]),
+            (r"\b[A-Z]+$", false, ["éA", " A", "aA", "KA", "A"]),
+            ("struct", true, ["STRUCT", "ſtruct", "strucT", "struçt", "s_____t"]),
+            ("kmem_cache", true, ["KMEM_CACHE", "kmem_CACHE", "KMEM", "kmem@cache", "X"]),
+        ] {
+            let re = Regex::new(pattern, Flags { ci, ..Flags::default() }).unwrap();
+            for pad in 0..=65 {
+                for suffix in suffixes {
+                    let hay = format!("{}{suffix}", "x".repeat(pad));
+                    let bytes = hay.as_bytes();
+                    assert_eq!(re.is_match(bytes), re.find_at(bytes, 0).is_some(), "{pattern} {hay}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn anchored_edges_and_vector_tails() {
+        for p in [r"^abc.*abc$", r"^.*x$", r".{1,99}[0-9]{3}$", r"(?:[ab]{2})\z"] {
+            let re = Regex::new(p, Flags::default()).unwrap();
+            for h in ["abc", "abcabc", "abcπabc", "abcabc\\nno", "123", "é123", "aa", "bb", "ax"] {
+                let h = h.replace("\\n", "\n");
+                assert_eq!(re.is_match(h.as_bytes()), re.find_at(h.as_bytes(), 0).is_some(), "{p} {h}");
+            }
+            assert!(!re.is_match(b"abc\xffabc"));
+        }
+        for n in 0..160 {
+            let mut h = vec![b'x'; 180];
+            h[n..n+4].copy_from_slice(b"TeST");
+            for i in [0, n, n+1] {
+                assert_eq!(folded_find(b"test", &h, i), find_lit(b"test", true, &h, i));
+            }
+        }
+    }
+
+    #[test]
+    fn folded_find_matches_scalar_at_every_offset() {
+        for needle in ["k", "ss", "kmem_cache", "@word[", "long_literal_with_underscores"] {
+            let mut hay = b"unrelated text with false candidates K123e and \xff ".to_vec();
+            hay.extend_from_slice(needle.to_ascii_uppercase().as_bytes());
+            hay.extend_from_slice(b" extra padding here ");
+            hay.extend_from_slice(needle.as_bytes());
+            for from in 0..=hay.len() + 1 {
+                let expected = hay.get(from..).and_then(|bytes| {
+                    bytes.windows(needle.len()).position(|s| s.eq_ignore_ascii_case(needle.as_bytes()))
+                }).map(|i| i + from);
+                assert_eq!(folded_find(needle.as_bytes(), &hay, from), expected, "{needle} at {from}");
+            }
+        }
+    }
 }
