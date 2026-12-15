@@ -1,39 +1,46 @@
 # greppp
 
-grep with an index. `gpp` keeps a trigram index of every text file under a folder, so a search only opens the few files that can match, then runs its own regex engine on them. output is the same as `rg -n`, `tests/parity.sh` checks that line for line.
-
-the matcher is greppp's own: regex parser, backtracking engine with a visited bitset (linear time, like RE2's BitState), literal prefilters, unicode tables generated from Unicode 16, searcher and printer. no ripgrep or regex crates.
+grep with an index. `gpp` keeps a trigram index of every text file under a folder, so a search only opens the few files that can match. output is the same as `rg -n`, `tests/parity.sh` checks that line for line.
 
 ```
 cd ~/code
 gpp 'sendRequest\(.*TL_'
-gpp daemon &
-gpp 'sendRequest\(.*TL_' ~/code/app
 gpp -i -w nullptr
+gpp replace old_name new_name
+gpp find invoice pdf
 ```
 
-- no setup step: searching a folder with no index answers right away with a plain parallel scan (rg speed) and starts indexing it in the background, every search after that is instant. `~` and `/` only get the scan
-- `gpp index [dir]` builds or refreshes the index, current folder by default (`--full` to rebuild, `--mem-mb 768` RAM budget, `--hidden`, `--no-ignore`, `--max-filesize-mb 16`)
-- `gpp replace <pattern> <replacement> [path...]` rewrites matches in place and only opens the files the index says can match. same flags as search (`-i -S -F -w -P -U -g -t -T`), `$1` / `${name}` in the replacement, `--dry-run` shows `- old` / `+ new` without writing. the index is updated right after, so the next search sees the new text
+on the linux kernel (97k files), cold cache: grep 17.5 s, rg 2.0 s, gpp 0.15 s. warm: rg ~90 ms, gpp 5-16 ms.
+
+## how it works
+
+- **index**: trigrams of every text file, varint postings, segments with tombstones, ~10% of the text size. a query becomes an and/or of trigrams, and only files that have all of them get opened
+- **no setup**: searching a folder with no index answers right away with a plain parallel scan and starts indexing it in the background. every search after that uses the index. `~` and `/` only get the scan
+- **daemon**: the first `gpp` command starts it in the background (`GPP_NO_DAEMON=1` turns that off). it watches every indexed folder and edits show up in ~150 ms
+- **own regex engine**: parser, lazy DFA, pike VM, a backtracker with a visited bitset for captures, backrefs and lookarounds, AVX2/SSE2 literal and class prefilters, unicode 16 tables, searcher and printer. no regex crate in the matcher (`regex-automata` only comes in through `globset`/`ignore` for `.gitignore` and `-g` globs)
+- **big files**: `-c` on a file over 8 MB splits it across cores. `GPP_THREADS=1` turns that off
+
+## commands
+
+- `gpp <pattern> [path...]` searches. flags work like rg: `-i` `-S` `-F` `-w` `-P` (lookarounds, backrefs) `-U` (multiline) `-v` `-l` `-c` `-o` `-m NUM` `-A/-B/-C NUM` `-g GLOB` `-t/-T TYPE` `-n/-N` `--heading/--no-heading` `-q` `-r TEXT` `-e` `-f FILE` `-a` `-E ENCODING` `--pre CMD` `--sort path|modified` `--files` `--json` `--color`, several paths at once, and `cmd | gpp pattern` reads stdin. plus `--fresh` (quick stat scan first when no daemon runs, ~0.2 s on 40k files) and `--stats`
 - a pattern that isn't valid regex (like `-> {`) is searched as plain text
-- `gpp daemon [dir...]` watches every indexed folder (or the ones given) and keeps the index live, edits show up in ~150 ms. the first `gpp` command starts it in the background by itself (`GPP_NO_DAEMON=1` turns that off)
+- `gpp index [dir]` builds or refreshes the index, current folder by default. `--full` rebuilds, `--mem-mb 768` RAM budget, `--hidden`, `--no-ignore`, `--max-filesize-mb 16`
+- `gpp replace <pattern> <replacement> [path...]` rewrites matches in place and only opens files the index says can match. same flags as search (`-i -S -F -w -P -U -g -t -T`), `$1` / `${name}` in the replacement, `--dry-run` shows `- old` / `+ new` without writing. the index is updated right after
+- `gpp daemon [dir...]` runs the watcher in the foreground
 - `gpp list` shows indexed folders, their size and whether a daemon has them
-- `gpp forget [dir]` deletes the index covering a folder, `--all` for every one. indexing a folder removes indexes nested inside it, and indexing a folder that's already inside an index refreshes the outer one
-- search flags work like rg: `-i` `-S` `-F` `-w` `-P` (lookarounds, backreferences) `-U` (multiline) `-v` `-l` `-c` `-o` `-m NUM` `-A/-B/-C NUM` `-g GLOB` `-t/-T TYPE` `-n/-N` `--heading/--no-heading` `-q` `-r TEXT` `-e` `-f FILE` `-a` `-E ENCODING` `--pre CMD` `--sort path|modified` `--files` `--json` `--color`, several paths, a config file (`~/.config/gpp/config` or `$GPP_CONFIG_PATH`, one flag per line, `--no-config` skips it) at once, and `cmd | gpp pattern` reads stdin. plus `--fresh` and `--stats`. `tests/parity.sh` checks them against rg line for line
+- `gpp forget [dir]` deletes the index covering a folder, `--all` for every one. indexing a folder removes indexes nested inside it, indexing a folder inside an index refreshes the outer one
 
-without a daemon, `--fresh` does a quick stat scan first (~0.2 s on 40k files) so results are never stale.
-
-indexes live in `~/.cache/gpp` (`%LOCALAPPDATA%\gpp` on windows, or `$GPP_INDEX_DIR`). searching any folder inside an indexed one just works.
+config file: `~/.config/gpp/config` or `$GPP_CONFIG_PATH`, one flag per line, `--no-config` skips it. indexes live in `~/.cache/gpp` (`%LOCALAPPDATA%\gpp` on windows, or `$GPP_INDEX_DIR`). searching any folder inside an indexed one just works.
 
 ## find, du, git status
 
-the same daemon also keeps a names index: every file and folder (hidden and gitignored ones too) with size, disk usage and date. three commands read it:
+the daemon also keeps a names index: every file and folder (hidden and gitignored too) with size, disk usage and date.
 
 - `gpp find <words>` finds files by name, Everything-style. words are ANDed, lowercase matches any case. `-E` searches the whole index instead of the current folder, `-t f|d|l`, `-x mp4,mkv`, `--size +1G`, `--changed 2h`, `-g GLOB`, `-p` full path, `--regex`, `-s size|time|name`, `-l` long, `-n NUM`
 - `gpp du [dir]` folder sizes without walking the disk, same numbers as `du` (hard links counted once), `-d` depth, `--apparent`, `-n` top
 - `gpp fsmonitor --install` inside a git repo makes `git status` ask the daemon what changed instead of checking every file
 
-without a running daemon the names index is rebuilt when it's older than 30 s (a whole home folder takes under a second), with the daemon it's always live.
+without a daemon the names index is rebuilt when it's older than 30 s (a whole home folder takes under a second).
 
 | home folder, 1.16M entries | classic | gpp |
 |---|---|---|
@@ -43,7 +50,7 @@ without a running daemon the names index is rebuilt when it's older than 30 s (a
 | names index build | | 0.72 s, 126 MB |
 | new file / moved folder / `rm -rf` visible | | ~100-130 ms |
 
-`git status` in chromium (525k tracked files): 1070 ms plain, 420 ms with untracked cache, 314 ms with gpp fsmonitor. with `-uno` it's 131 ms vs 77 ms. the rest is git walking its own untracked cache. `tests/names.sh` checks find and du against `find`/`du`, `tests/fsmonitor.sh` checks git status output against plain git.
+`git status` in chromium (525k tracked files): 1070 ms plain, 420 ms with untracked cache, 314 ms with gpp fsmonitor. with `-uno` it's 131 ms vs 77 ms. `tests/names.sh` checks find and du against `find`/`du`, `tests/fsmonitor.sh` checks git status against plain git.
 
 ## install
 
@@ -58,7 +65,7 @@ git clone https://github.com/PoZorKino/greppp && cd greppp/contrib/aur && makepk
 systemctl --user enable --now gpp-daemon
 ```
 
-keep indexes live in the background (linux, systemd, cargo install):
+daemon as a systemd user service (cargo install):
 
 ```
 mkdir -p ~/.config/systemd/user
@@ -68,30 +75,50 @@ systemctl --user enable --now gpp-daemon
 
 ## windows
 
-builds for windows with plain `cargo install`, there's no C code. on NTFS, `gpp index`, `--fresh` and daemon start read the USN change journal from where the last run left off, so they only look at files that changed instead of re-stat'ing the whole tree. if the drive has no change journal yet, gpp turns one on (needs admin, like Everything does). it falls back to a full scan when the journal can't be read or was reset, `GPP_DEBUG=1` says why. CI runs this on github's windows runners.
+plain `cargo install`, no C code. on NTFS, `gpp index`, `--fresh` and daemon start read the USN change journal from where the last run left off, so they only look at files that changed. if the drive has no journal yet, gpp turns one on (needs admin, like Everything). it falls back to a full scan when the journal can't be read or was reset, `GPP_DEBUG=1` says why. CI runs this on github's windows runners.
 
 ## numbers
 
-For a single large file, [these benchmarks](tools/matcher-bench/large-results.md) compare elapsed and CPU time for counts and numbered output. The 11/11 result against rg was for **multithreaded `gpp -c`** on a machine with 16 logical CPUs. Unlimited line counts on files of at least 8 MiB can use multiple workers. Set `GPP_THREADS=1` to measure one worker. Numbered output (`-n`) scans a single file sequentially.
+16-core ryzen 7 4750G, nvme, linux.
 
-### indexed directory searches
+### indexed searches, linux kernel
 
-linux kernel, 97k files, 1.6 GB of text, nvme, 16 cores:
+97k files, 1.6 GB of text. cold means `echo 3 > /proc/sys/vm/drop_caches` before each run (`tests/cold.sh`).
 
 | | grep | rg | gpp |
 |---|---|---|---|
-| `kmem_cache_alloc_node`, cold cache | 10097 ms | 1247 ms | 86 ms |
+| `kmem_cache_alloc_node`, cold | 17464 ms | 2010 ms | 147 ms |
 | `kmem_cache_alloc_node`, warm | 1101 ms | 89 ms | 5 ms |
 | `-w EXPORT_SYMBOL_GPL`, warm | 1070 ms | 90 ms | 10 ms |
 | `spin_lock_irqsave\(&.*->lock`, warm | 974 ms | 98 ms | 9 ms |
 | `-i drm_atomic_helper_commit`, warm | 2523 ms | 98 ms | 6 ms |
 | `copy_from_user\|copy_to_user`, warm | 1621 ms | 85 ms | 16 ms |
 
-same lines as rg on every query. index: 2.3 s cold, 1.3 s warm, 152 MB, ~600 MB peak RAM (`--mem-mb` caps it). cold means `echo 3 > /proc/sys/vm/drop_caches` before each run, see `tests/cold.sh`.
+same lines as rg on every query. index: 2.5 s cold, 1.3 s warm, 152 MB, ~600 MB peak RAM (`--mem-mb` caps it). the cold row is from dec 15 2026 on a 95% full disk, an earlier run on the same box got grep 10.1 s, rg 1.25 s, gpp 86 ms. same ~14x gap both times.
+
+### one big file, no index
+
+774 MB of kernel source in one file, warm, median of 5, ms. this is the regex engine vs rg's, with no index to help. same counts and byte-for-byte the same `-n` output as rg.
+
+| pattern | gpp -c | gpp -c, 1 thread | rg -c | gpp -n | rg -n |
+|---|---:|---:|---:|---:|---:|
+| `EXPORT_SYMBOL` | 52 | 104 | 107 | 138 | 123 |
+| `-i mutex_lock` | 53 | 132 | 133 | 149 | 157 |
+| `spin_lock\|spin_unlock\|mutex_lock` | 51 | 111 | 129 | 139 | 155 |
+| `[A-Z]{3,}_[0-9]+` | 69 | 396 | 1272 | 513 | 1454 |
+| `\bstatic\s+inline\b` | 52 | 122 | 131 | 137 | 157 |
+| `\w+_init\(` | 48 | 110 | 128 | 153 | 140 |
+| `^\s*#define\s+\w+\s+0x[0-9a-f]+` | 128 | 1161 | 1468 | 1467 | 1969 |
+| `(struct\|union)\s+\w+\s*\{` | 49 | 155 | 175 | 183 | 202 |
+| `\p{Lu}\p{Ll}+ \p{Ll}+` | 49 | 197 | 1235 | 277 | 1290 |
+| `[a-z]+\.[a-z]+@[a-z]+\.(com\|org)` | 55 | 134 | 1221 | 146 | 1230 |
+| `for \(.*;.*;.*\)` | 48 | 104 | 99 | 135 | 127 |
+
+on 1 thread gpp is faster on 10/11 for `-c` and 9/11 for `-n`. threaded `-c` uses all cores, so it's faster in wall time but burns 2-6x more cpu than rg. more runs in [tools/matcher-bench](tools/matcher-bench/large-results.md).
 
 ### replace
 
-`kmem_cache_alloc_node` -> `KMEM_X` across the whole kernel (97k files), all four give the same 48 changes:
+`kmem_cache_alloc_node` -> `KMEM_X` across the whole kernel, all four give the same 48 changes:
 
 | | time |
 |---|---|
@@ -102,7 +129,7 @@ same lines as rg on every query. index: 2.3 s cold, 1.3 s warm, 152 MB, ~600 MB 
 
 ### chromium
 
-chromium + linux + ffmpeg in one index, 587k files: indexed in 11 s. searching `g_time_ticks_now_function` in the chromium checkout (523k files):
+chromium + linux + ffmpeg in one index, 587k files: indexed in 11 s. `g_time_ticks_now_function` in the chromium checkout (523k files):
 
 | | rg | gpp |
 |---|---|---|
@@ -113,7 +140,7 @@ the index narrows 523k files down to 98 candidates, 8 of them match.
 
 ### vs zoekt
 
-same kernel, zoekt `zoekt-index -parallelism 16 -disable_ctags`, searched with the `zoekt` cli:
+same kernel, `zoekt-index -parallelism 16 -disable_ctags`, searched with the `zoekt` cli:
 
 | | rg | zoekt | gpp |
 |---|---|---|---|
@@ -131,7 +158,7 @@ zoekt is built to run as a server that keeps its shards loaded, and it also rank
 
 ### vs qgrep and codesearch
 
-same kernel, warm, best of 5. qgrep set to index every file (its default config skips files like `Kconfig` and `Makefile`), codesearch is `cindex` / `csearch -n`:
+same kernel, warm, best of 5. qgrep set to index every file (its default skips files like `Kconfig` and `Makefile`), codesearch is `cindex` / `csearch -n`:
 
 | | rg | csearch | qgrep | gpp |
 |---|---|---|---|---|
@@ -152,17 +179,15 @@ daemon, 14k file tree: single edit visible in 140 ms, 5000 new files in 450 ms, 
 
 ## known limitations
 
-- ordinary `-c` searches on explicitly named files count past NUL bytes. printing and directory searches still stop at a binary cutoff that can differ from rg. use `-a` to search the entire file as text
-- patterns with no 3-character literal (`a.*b`, `\w+`, `-v`) give the index nothing to look up, so they read every file and run at rg speed. every trigram index (zoekt, codesearch, qgrep) has this
-- `gpp fsmonitor`: on huge repos git still walks its own untracked cache, so expect ~3-4x on `git status`, not 10x. if your git has its own fsmonitor daemon (2.4x+), `--install` uses that, it's a bit faster than any hook
-- if the folder has more subfolders than `fs.inotify.max_user_watches`, the daemon falls back to rescanning it every 30 s and prints the `sysctl` line to raise the limit
-- the binary is called `gpp`, which clashes with the unrelated `gpp` preprocessor package on some distros
-- the index lives in `~/.cache/gpp` and takes about 10% of the text size, indexing peaks around 400 MB of RAM (`--mem-mb` changes it)
-- windows: the USN journal path runs in CI on github's windows runners, still few real-world reports. macOS builds and passes tests but has had little real use
+- patterns with no 3-character literal (`a.*b`, `\w+`, `-v`) give the index nothing to look up, so they read every file. every trigram index (zoekt, codesearch, qgrep) has this. the engine is still about rg speed or faster there, see the big file table
+- files with NUL bytes: `-c` on a file you name counts past them like rg. printing and directory searches stop at a binary cutoff that can differ from rg's. `-a` searches the whole file as text
 - giant generated files (like the 5-16 MB AMD register headers in linux) contain almost every 3-letter combination, so they're candidates for most queries. sparse n-grams would fix that and aren't done yet
-- the regex engine is a backtracker: full scans with no literal to look for (`-v`, `[0-9]{10}`) run about 1-2x rg's time instead of faster. indexed searches don't notice
-- patterns that only ever match an empty string (`^`, `$`, `^$`) combined with `-U -o`, `-U -C` or an unterminated last line print slightly differently from rg, whose own output there isn't consistent (`rg -U -c '$'` and `rg -c '$'` disagree). `tests/fuzz.py` diffs 4750 other pattern/flag/input combinations against rg and finds no difference
-- unicode: `\w`, `\d`, `\p{L}`-style general categories and case folding come from Unicode 16 tables. script classes like `\p{Greek}` aren't supported. `-P` supports lookarounds and backreferences, not the rest of PCRE (no recursion, no atomic groups beyond `(?>...)` as a plain group)
+- `gpp fsmonitor`: on huge repos git still walks its own untracked cache, so expect ~3-4x on `git status`, not 10x. if your git has its own fsmonitor daemon (2.4x+), `--install` uses that
+- if the folder has more subfolders than `fs.inotify.max_user_watches`, the daemon falls back to rescanning every 30 s and prints the `sysctl` line to raise the limit
+- patterns that only ever match an empty string (`^`, `$`, `^$`) with `-U -o`, `-U -C` or an unterminated last line print slightly differently from rg, whose own output there isn't consistent (`rg -U -c '$'` and `rg -c '$'` disagree). `tests/fuzz.py` diffs 4834 other pattern/flag/input combos against rg and finds no difference
+- unicode: `\w`, `\d`, `\p{L}`-style categories and case folding come from Unicode 16. script classes like `\p{Greek}` aren't supported. `-P` has lookarounds and backrefs, not the rest of PCRE (no recursion, `(?>...)` is a plain group)
+- the binary is called `gpp`, which clashes with the unrelated `gpp` preprocessor package on some distros
+- windows: the USN path runs in CI, still few real-world reports. macOS builds and passes tests but has had little real use
 
 ## license
 
