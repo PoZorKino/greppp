@@ -49,3 +49,36 @@ python3 tools/matcher-bench/large.py "$HOME/bench/linux" --print-lines
 ~~~
 
 Pass `--before /path/to/previous/gpp` to include a one-worker baseline executable. The one-worker invocation sets `GPP_THREADS=1`. The default uses the shared Rayon pool for ordinary, unlimited line counts on inputs of at least 8 MiB. Multiline searches, early exits and count limits retain their ordered paths. This result depends on the corpus, cache warmth, memory bandwidth and available CPU cores.
+
+## Follow-up on Chromium and Linux
+
+This run measures the change to numbered output and anchored matching against the local release executable saved before the change. It covers a subset of the patterns above and five Chromium queries. All gpp commands used `GPP_THREADS=1`. Times are median wall milliseconds over three runs after one warm-up, rotating the order of the three programs. The warm-up verified identical stdout and successful exits for all three. Output went to regular files on tmpfs. Small differences can change between runs.
+
+The Chromium input combines all 479,367 eligible tracked text files at `437456114573263c989fa4ca004f6849a62d40df` into one file. This measures single-file CLI performance and excludes directory traversal and index lookups. The corpus has 3,289,483,371 bytes and 69,971,784 lines. SHA-256 is `1aa95fba09e934993995e807e607abbd50dc5e4bea07b690bb29c01ad197afb5`. The Linux input is the same 774 MiB file used above.
+
+~~~sh
+python3 tools/matcher-bench/corpus.py "$HOME/bench/chromium" --all-text > /tmp/chromium.txt
+GPP_NO_DAEMON=1 GPP_THREADS=1 target/release/gpp --no-config -n WebContents /tmp/chromium.txt
+rg --no-config -n WebContents /tmp/chromium.txt
+~~~
+
+| Input | Pattern | Mode | Lines | Previous gpp | New gpp | rg |
+|---|---|---|---:|---:|---:|---:|
+| Chromium | `WebContents` | `-n` | 139,186 | 568.8 | 503.6 | 567.3 |
+| Chromium | `WebContents` | `-c` | 139,186 | 437.6 | 438.6 | 404.0 |
+| Chromium | `\w+ForTesting\(` | `-n` | 138,211 | 594.1 | 534.6 | 564.9 |
+| Chromium | `\w+ForTesting\(` | `-c` | 138,211 | 445.2 | 456.6 | 431.4 |
+| Chromium | `for \(.*;.*;.*\)` | `-n` | 69,166 | 658.5 | 592.2 | 573.3 |
+| Chromium | `for \(.*;.*;.*\)` | `-c` | 69,166 | 466.6 | 466.1 | 449.8 |
+| Chromium | `^\s*class\s+\w+` | `-n` | 222,822 | 663.9 | 605.2 | 628.4 |
+| Chromium | `^\s*class\s+\w+` | `-c` | 222,822 | 501.4 | 519.3 | 527.4 |
+| Chromium | `\bstatic\s+inline\b` | `-n` | 1,685 | 623.1 | 568.3 | 630.8 |
+| Chromium | `\bstatic\s+inline\b` | `-c` | 1,685 | 478.4 | 471.2 | 454.9 |
+| Linux | `EXPORT_SYMBOL` | `-n` | 11,069 | 140.1 | 126.0 | 133.4 |
+| Linux | `EXPORT_SYMBOL` | `-c` | 11,069 | 118.0 | 110.5 | 107.0 |
+| Linux | `\w+_init\(` | `-n` | 30,801 | 156.9 | 139.8 | 150.4 |
+| Linux | `\w+_init\(` | `-c` | 30,801 | 124.3 | 120.5 | 119.3 |
+| Linux | `for \(.*;.*;.*\)` | `-n` | 32,511 | 160.6 | 134.6 | 152.6 |
+| Linux | `for \(.*;.*;.*\)` | `-c` | 32,511 | 125.0 | 120.9 | 129.0 |
+| Linux | `^\s*#define\s+\w+\s+0x[0-9a-f]+` | `-n` | 4,310,795 | 1726.4 | 1294.8 | 2302.5 |
+| Linux | `^\s*#define\s+\w+\s+0x[0-9a-f]+` | `-c` | 4,310,795 | 1189.1 | 818.8 | 1551.8 |

@@ -1,4 +1,5 @@
 pub mod class;
+mod anchored;
 mod dfa;
 mod exec;
 mod precheck;
@@ -74,6 +75,7 @@ pub struct Regex {
 }
 
 enum Special {
+    Anchored(anchored::Anchored),
     Alternating(Box<runs::Alternating>),
     WordPrefix(memchr::memmem::Finder<'static>),
     #[cfg(target_arch = "x86_64")]
@@ -671,6 +673,8 @@ impl Regex {
                 && literal.as_ref().is_some_and(|ls| ls.iter().all(|l| l.ci)));
         let special = if prog.runs.is_some() && literal.is_none() {
             None
+        } else if let Some(a) = anchored::Anchored::compile(&node) {
+            Some(Special::Anchored(a))
         } else if let Some(prefix) = word_prefix(&prog) {
             Some(prefix)
         } else if let Some(d) = delimited::Delimited::compile(&node) {
@@ -736,6 +740,7 @@ impl Regex {
         }
         if let Some(special) = &self.special {
             let hit = match special {
+                Special::Anchored(a) => a.search(hay),
                 Special::WordPrefix(f) => {
                     let mut from = 0;
                     let mut fuel = 96usize;
@@ -805,6 +810,18 @@ impl Regex {
     pub fn find_literal(&self, hay: &[u8], from: usize) -> Option<usize> {
         let lits = self.literal.as_ref()?;
         Some(lits.iter().filter_map(|l| find_lit(&l.bytes, l.ci, hay, from)).min().unwrap_or(usize::MAX))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub fn required_bytes(&self) -> Option<&[u8]> {
+        let [lit] = self.literal.as_deref()? else { return None };
+        (!lit.ci && (4..=32).contains(&lit.bytes.len()) && self.folded.is_none()
+            && !lit.bytes.contains(&b'\n')).then_some(&lit.bytes)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub fn matches_literal_line(&self, line: &[u8]) -> bool {
+        self.exact_literal || self.is_match(line)
     }
 
     pub fn line_scan(&self, data: &[u8]) -> Option<LineScan<'_>> {

@@ -527,8 +527,64 @@ fn count_output(o: &Opts, path: Option<&[u8]>, n: u64) -> (Vec<u8>, bool) {
     (out, n > 0)
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+unsafe fn numbered_literal(p: &mut Printer<'_>, data: &[u8], lit: &[u8]) -> Option<()> {
+    use std::arch::x86_64::*;
+
+    let pair = memchr::arch::all::packedpair::Pair::new(lit)?;
+    let (a, b) = (pair.index1() as usize, pair.index2() as usize);
+    let (a, b) = (a.min(b), a.max(b));
+    let left = _mm256_set1_epi8(lit[a] as i8);
+    let right = _mm256_set1_epi8(lit[b] as i8);
+    let lf = _mm256_set1_epi8(b'\n' as i8);
+    let mut lineno = 1u64;
+    let mut resume = 0;
+    let mut at = 0;
+    let text = p.o.text;
+    let mut candidate = |i: usize, number: u64, resume: &mut usize| {
+        if i < *resume || i < a || !data[i-a..].starts_with(lit) { return; }
+        let start = line_start(data, i);
+        let end = line_end(data, i);
+        *resume = end + 1;
+        if p.re.matches_literal_line(&data[start..end]) {
+            p.line(data, start, end, number, true);
+        }
+    };
+    while data.len() - at >= 32 + b - a {
+        let x = _mm256_loadu_si256(data[at..].as_ptr().cast());
+        let y = _mm256_loadu_si256(data[at+b-a..].as_ptr().cast());
+        let pair = _mm256_and_si256(_mm256_cmpeq_epi8(x, left), _mm256_cmpeq_epi8(y, right));
+        let mut hits = _mm256_movemask_epi8(pair) as u32;
+        let lines = _mm256_movemask_epi8(_mm256_cmpeq_epi8(x, lf)) as u32;
+        if !text && _mm256_movemask_epi8(_mm256_cmpeq_epi8(x, _mm256_setzero_si256())) != 0 {
+            return None;
+        }
+        while hits != 0 && at + 32 > resume {
+            let k = hits.trailing_zeros();
+            candidate(at + k as usize, lineno + (lines & ((1 << k) - 1)).count_ones() as u64, &mut resume);
+            hits &= hits - 1;
+        }
+        lineno += lines.count_ones() as u64;
+        at += 32;
+    }
+    for i in at..data.len() {
+        if !text && data[i] == 0 { return None; }
+        if data[i] == lit[a] { candidate(i, lineno, &mut resume); }
+        lineno += (data[i] == b'\n') as u64;
+    }
+    Some(())
+}
+
 fn print_blocks(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> Option<(Vec<u8>, bool)> {
     let mut p = Printer { o, re, path, out: Vec::new(), header_done: false };
+    #[cfg(target_arch = "x86_64")]
+    if o.line_number && !o.invert && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("popcnt") {
+        if let Some(lit) = re.required_bytes() {
+            unsafe { numbered_literal(&mut p, data, lit)?; }
+            return Some((p.out, p.header_done));
+        }
+    }
     let mut start = 0;
     let mut lineno = 1;
     while start < data.len() {
@@ -781,6 +837,33 @@ mod tests {
             }
             let o = Opts { line_number: true, ..Opts::default() };
             assert_eq!(search(&o, &re, &data, None), (expected, true), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn numbered_literals_in_every_lane() {
+        let mut data = vec![b'x'; BLOCK];
+        data.push(b'\n');
+        for n in 0..64 {
+            data.extend(std::iter::repeat_n(b' ', n));
+            data.extend_from_slice(b"needle needle7\n\nneedle3\nneedle\n");
+        }
+        data.extend_from_slice("éééé\nneedle8".as_bytes());
+        for pattern in ["needle", "needle[0-9]", "éé", "xxxx", "absent"] {
+            let re = Regex::new(pattern, Flags::default()).unwrap();
+            let mut o = Opts { line_number: true, ..Opts::default() };
+            let got = search(&o, &re, &data, Some(b"file"));
+            o.max_count = Some(u64::MAX);
+            let expected = search(&o, &re, &data, Some(b"file"));
+            assert!(got == expected, "{pattern}");
+        }
+        let re = Regex::new("needle", Flags::default()).unwrap();
+        let o = Opts { line_number: true, ..Opts::default() };
+        for i in [BLOCK, BLOCK + 31, data.len() - 1] {
+            let old = data[i];
+            data[i] = 0;
+            assert_eq!(search(&o, &re, &data, None), (Vec::new(), false));
+            data[i] = old;
         }
     }
 
