@@ -170,10 +170,14 @@ impl P<'_> {
             if fl.g {
                 greedy = !greedy;
             }
-            if self.pcre && self.eat('+') {
+            let possessive = self.pcre && self.eat('+');
+            if possessive {
                 greedy = true;
             }
             atom = Node::Repeat { node: Box::new(atom), min, max, greedy };
+            if possessive {
+                atom = Node::Atomic(Box::new(atom));
+            }
             seen = true;
             self.skip_x(fl);
         }
@@ -246,7 +250,7 @@ impl P<'_> {
         self.pos += 1;
         Ok(Some(match c {
             '(' => return self.group(fl, depth),
-            '[' => Node::Class(self.class_body(fl)?),
+            '[' => Node::Class(self.class_body(fl, depth + 1)?),
             '.' => Node::Any { nl: fl.s },
             '^' => Node::Look(if fl.m { Look::StartLine } else { Look::StartText }),
             '$' => Node::Look(if fl.m { Look::EndLine } else { Look::EndText }),
@@ -289,7 +293,7 @@ impl P<'_> {
                     if !self.eat(')') {
                         return Err(self.err("unclosed group"));
                     }
-                    return Ok(Some(Node::Group { node: Box::new(node), cap: None }));
+                    return Ok(Some(Node::Atomic(Box::new(node))));
                 }
             } else if matches!(self.peek(), Some('=') | Some('!')) || (self.peek() == Some('<') && matches!(self.peek_at(1), Some('=') | Some('!'))) {
                 return Err(self.err("look-around is not supported, use -P"));
@@ -408,7 +412,7 @@ impl P<'_> {
         u32::from_str_radix(&txt, 16).ok().and_then(char::from_u32).ok_or_else(|| self.err("invalid hex escape"))
     }
 
-    fn uclass(&mut self, neg: bool) -> Result<Ranges, ParseError> {
+    fn uclass(&mut self, neg: bool, ci: bool) -> Result<Ranges, ParseError> {
         let name: String = if self.eat('{') {
             let s = self.pos;
             while self.peek().map(|c| c != '}').unwrap_or(false) {
@@ -433,6 +437,7 @@ impl P<'_> {
             None => (name, false),
         };
         let r = class::unicode_class(&name).ok_or_else(|| self.err(&format!("unsupported unicode class {name}")))?;
+        let r = if ci { class::case_fold(&r) } else { r };
         Ok(if neg ^ inner_neg { class::complement(&r) } else { r })
     }
 
@@ -471,16 +476,8 @@ impl P<'_> {
             'W' => Node::Class(class::complement(&if fl.u { class::word().clone() } else { class::ascii_class("word").unwrap() })),
             's' => self.cls(class::space(), fl),
             'S' => Node::Class(class::complement(&class::space())),
-            'p' => {
-                let r = self.uclass(false)?;
-                self.cls(r, fl)
-            }
-            'P' => {
-                let name_pos = self.pos;
-                let pos_r = self.uclass(false)?;
-                let _ = name_pos;
-                Node::Class(class::complement(&if fl.i { class::case_fold(&pos_r) } else { pos_r }))
-            }
+            'p' => Node::Class(self.uclass(false, fl.i)?),
+            'P' => Node::Class(self.uclass(true, fl.i)?),
             'b' => {
                 if self.peek() == Some('{') {
                     let s = self.pos;
@@ -488,7 +485,9 @@ impl P<'_> {
                         self.pos += 1;
                     }
                     let kind: String = self.c[s + 1..self.pos].iter().collect();
-                    self.eat('}');
+                    if !self.eat('}') {
+                        return Err(self.err("unclosed word boundary"));
+                    }
                     match kind.as_str() {
                         "start" => Node::Look(Look::WordStart),
                         "end" => Node::Look(Look::WordEnd),
@@ -512,7 +511,9 @@ impl P<'_> {
                 }
                 let mut n = c.to_digit(10).unwrap() as usize;
                 while let Some(d) = self.peek().and_then(|c| c.to_digit(10)) {
-                    n = n * 10 + d as usize;
+                    n = n.checked_mul(10)
+                        .and_then(|v| v.checked_add(d as usize))
+                        .ok_or_else(|| self.err("backreference number too big"))?;
                     self.pos += 1;
                 }
                 self.has_backref = true;
@@ -523,63 +524,53 @@ impl P<'_> {
         })
     }
 
-    fn class_body(&mut self, fl: &Fl) -> Result<Ranges, ParseError> {
+    fn class_body(&mut self, fl: &Fl, depth: usize) -> Result<Ranges, ParseError> {
+        if depth > 250 {
+            return Err(self.err("regex is nested too deep"));
+        }
         let neg = self.eat('^');
         let mut set: Ranges = Vec::new();
+        let mut acc: Option<(u8, Ranges)> = None;
         let mut first = true;
+        let apply = |acc: Option<(u8, Ranges)>, cur: Ranges| -> Ranges {
+            let b = if fl.i { class::case_fold(&cur) } else { class::norm(cur) };
+            match acc {
+                None => b,
+                Some((0, a)) => class::intersect(&a, &b),
+                Some((1, a)) => class::difference(&a, &b),
+                Some((_, a)) => class::sym_diff(&a, &b),
+            }
+        };
         loop {
             let Some(c) = self.peek() else { return Err(self.err("unclosed character class")) };
             if c == ']' && !first {
                 self.pos += 1;
                 break;
             }
-            for (op, kind) in [("&&", 0), ("--", 1), ("~~", 2)] {
-                let chars: Vec<char> = op.chars().collect();
-                if !first && self.c[self.pos..].starts_with(&chars) {
-                    self.pos += 2;
-                    let rhs = self.class_rest(fl)?;
-                    let (a, b) = if fl.i { (class::case_fold(&set), class::case_fold(&rhs)) } else { (set.clone(), rhs) };
-                    set = match kind {
-                        0 => class::intersect(&a, &b),
-                        1 => class::difference(&a, &b),
-                        _ => class::sym_diff(&a, &b),
-                    };
-                    return Ok(if neg { class::complement(&set) } else { set });
+            let mut matched_op = None;
+            if !first {
+                for (op, kind) in [(['&', '&'], 0u8), (['-', '-'], 1u8), (['~', '~'], 2u8)] {
+                    if self.c[self.pos..].starts_with(&op) {
+                        matched_op = Some(kind);
+                        break;
+                    }
                 }
             }
+            if let Some(kind) = matched_op {
+                self.pos += 2;
+                let left = apply(acc.take(), std::mem::take(&mut set));
+                acc = Some((kind, left));
+                continue;
+            }
             first = false;
-            let item = self.class_item(fl)?;
+            let item = self.class_item(fl, depth)?;
             set.extend(item);
         }
-        let set = if fl.i { class::case_fold(&set) } else { class::norm(set) };
+        let set = apply(acc, set);
         Ok(if neg { class::complement(&set) } else { set })
     }
 
-    fn class_rest(&mut self, fl: &Fl) -> Result<Ranges, ParseError> {
-        let mut set: Ranges = Vec::new();
-        loop {
-            let Some(c) = self.peek() else { return Err(self.err("unclosed character class")) };
-            if c == ']' {
-                self.pos += 1;
-                return Ok(class::norm(set));
-            }
-            for (op, kind) in [("&&", 0), ("--", 1), ("~~", 2)] {
-                let chars: Vec<char> = op.chars().collect();
-                if self.c[self.pos..].starts_with(&chars) {
-                    self.pos += 2;
-                    let rhs = self.class_rest(fl)?;
-                    return Ok(match kind {
-                        0 => class::intersect(&set, &rhs),
-                        1 => class::difference(&set, &rhs),
-                        _ => class::sym_diff(&set, &rhs),
-                    });
-                }
-            }
-            set.extend(self.class_item(fl)?);
-        }
-    }
-
-    fn class_item(&mut self, fl: &Fl) -> Result<Ranges, ParseError> {
+    fn class_item(&mut self, fl: &Fl, depth: usize) -> Result<Ranges, ParseError> {
         if self.c[self.pos..].starts_with(&['[', ':']) {
             let s = self.pos;
             self.pos += 2;
@@ -598,7 +589,7 @@ impl P<'_> {
         }
         if self.peek() == Some('[') {
             self.pos += 1;
-            return self.class_body(fl);
+            return self.class_body(fl, depth + 1);
         }
         let lo = self.class_char(fl)?;
         let lo = match lo {
@@ -637,8 +628,8 @@ impl P<'_> {
             'W' => class::complement(&if fl.u { class::word().clone() } else { class::ascii_class("word").unwrap() }),
             's' => class::space(),
             'S' => class::complement(&class::space()),
-            'p' => self.uclass(false)?,
-            'P' => self.uclass(true)?,
+            'p' => self.uclass(false, fl.i)?,
+            'P' => self.uclass(true, fl.i)?,
             'b' if self.pcre => return Ok(Ok('\x08')),
             _ => return Err(self.err(&format!("unrecognized escape \\{e} in class"))),
         };

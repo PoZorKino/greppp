@@ -59,8 +59,8 @@ fn edge(n: &Node, look: Look) -> Option<u128> {
     if matches(n) { return Some(0); }
     if let Node::Alt(v) = ungroup(n) {
         if let [a, b] = v.as_slice() {
-            if matches(a) { return mask(b); }
-            if matches(b) { return mask(a); }
+            if matches(a) { return mask(b).filter(|&m| m != 0); }
+            if matches(b) { return mask(a).filter(|&m| m != 0); }
         }
     }
     None

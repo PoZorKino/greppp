@@ -45,6 +45,7 @@ pub enum Node {
     Repeat { node: Box<Node>, min: u32, max: Option<u32>, greedy: bool },
     Backref { group: usize, ci: bool },
     Around { node: Box<Node>, ahead: bool, negate: bool },
+    Atomic(Box<Node>),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -494,7 +495,7 @@ pub fn can_match_newline(n: &Node) -> bool {
         Node::Lit { c, .. } => *c == '\n',
         Node::Class(r) => class::contains(r, 10),
         Node::Any { nl } => *nl,
-        Node::Group { node, .. } | Node::Repeat { node, .. } => can_match_newline(node),
+        Node::Group { node, .. } | Node::Repeat { node, .. } | Node::Around { node, .. } | Node::Atomic(node) => can_match_newline(node),
         Node::Concat(v) | Node::Alt(v) => v.iter().any(can_match_newline),
         Node::Backref { .. } => true,
         _ => false,
@@ -504,7 +505,7 @@ pub fn can_match_newline(n: &Node) -> bool {
 fn has_newline_lit(n: &Node) -> bool {
     match n {
         Node::Lit { c, .. } => *c == '\n',
-        Node::Group { node, .. } | Node::Repeat { node, .. } | Node::Around { node, .. } => has_newline_lit(node),
+        Node::Group { node, .. } | Node::Repeat { node, .. } | Node::Around { node, .. } | Node::Atomic(node) => has_newline_lit(node),
         Node::Concat(v) | Node::Alt(v) => v.iter().any(has_newline_lit),
         _ => false,
     }
@@ -550,7 +551,7 @@ fn better(a: Option<Lits>, b: Option<Lits>) -> Option<Lits> {
 fn required(n: &Node) -> Option<Lits> {
     match n {
         Node::Lit { c, ci } if !(*ci && !c.is_ascii()) => Some(vec![finish(Literal { finder: None, bytes: lit_bytes(*c), ci: *ci })]),
-        Node::Group { node, .. } => required(node),
+        Node::Group { node, .. } | Node::Atomic(node) => required(node),
         Node::Repeat { node, min, .. } if *min >= 1 => required(node),
         Node::Alt(branches) => {
             let mut all = Vec::new();
@@ -619,7 +620,7 @@ impl LineEdges {
         if memchr::memchr(b'\n', h).is_some() { return None; }
         if !h.last().is_some_and(|&b| b < 128 && self.last & (1 << b) != 0) { return Some(false); }
         let (prefix, suffix) = self.frame.as_ref()?;
-        Some(h.starts_with(prefix) && h.ends_with(suffix) && std::str::from_utf8(h).is_ok())
+        Some(h.len() >= prefix.len() + suffix.len() && h.starts_with(prefix) && h.ends_with(suffix) && std::str::from_utf8(h).is_ok())
     }
 }
 
@@ -712,9 +713,24 @@ impl Regex {
     }
 
     pub fn captures_at(&self, hay: &[u8], start: usize, caps: &mut [Option<usize>]) -> bool {
+        if self.exact_literal && caps.len() <= 2 && start <= hay.len() {
+            if let Some([lit]) = self.literal.as_deref() {
+                if !lit.ci {
+                    if let Some(i) = lit.finder.as_ref().unwrap().find(&hay[start..]) {
+                        if caps.len() >= 2 {
+                            caps[0] = Some(start + i);
+                            caps[1] = Some(start + i + lit.bytes.len());
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+            }
+        }
         exec::search(&self.prog, hay, start, caps)
     }
 
+    #[cfg(test)]
     pub fn captures_at_any(&self, hay: &[u8], start: usize, caps: &mut [Option<usize>]) -> bool {
         exec::search_mode(&self.prog, hay, start, caps, false)
     }
@@ -809,7 +825,26 @@ impl Regex {
 
     pub fn find_literal(&self, hay: &[u8], from: usize) -> Option<usize> {
         let lits = self.literal.as_ref()?;
-        Some(lits.iter().filter_map(|l| find_lit(&l.bytes, l.ci, hay, from)).min().unwrap_or(usize::MAX))
+        if from > hay.len() {
+            return Some(usize::MAX);
+        }
+        let mut best = usize::MAX;
+        for l in lits {
+            let p = if !l.ci {
+                l.finder.as_ref().unwrap().find(&hay[from..]).map(|i| from + i)
+            } else {
+                find_lit(&l.bytes, true, hay, from)
+            };
+            if let Some(i) = p {
+                if i < best {
+                    best = i;
+                    if best == from {
+                        break;
+                    }
+                }
+            }
+        }
+        Some(best)
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -878,8 +913,10 @@ impl Regex {
                 Err(_) => self.group_index(&name),
             };
             if let Some(g) = idx {
-                if let (Some(Some(s)), Some(Some(e))) = (caps.get(2 * g), caps.get(2 * g + 1)) {
-                    dst.extend_from_slice(&hay[*s..*e]);
+                if let Some(a) = g.checked_mul(2) {
+                    if let (Some(Some(s)), Some(Some(e))) = (caps.get(a), caps.get(a + 1)) {
+                        dst.extend_from_slice(&hay[*s..*e]);
+                    }
                 }
             }
             i = next;
@@ -890,7 +927,7 @@ impl Regex {
 fn check_backrefs(n: &Node, groups: usize) -> Result<(), String> {
     match n {
         Node::Backref { group, .. } if *group > groups || *group == 0 => Err(format!("backreference \\{group} has no group")),
-        Node::Group { node, .. } | Node::Repeat { node, .. } | Node::Around { node, .. } => check_backrefs(node, groups),
+        Node::Group { node, .. } | Node::Repeat { node, .. } | Node::Around { node, .. } | Node::Atomic(node) => check_backrefs(node, groups),
         Node::Concat(v) | Node::Alt(v) => v.iter().try_for_each(|x| check_backrefs(x, groups)),
         _ => Ok(()),
     }

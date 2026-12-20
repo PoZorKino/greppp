@@ -72,7 +72,7 @@ fn analyze(n: &Node) -> Info {
             Info::Exact(set)
         }
         Node::Any { .. } | Node::Backref { .. } => Info::Match(Query::All),
-        Node::Group { node, .. } => analyze(node),
+        Node::Group { node, .. } | Node::Atomic(node) => analyze(node),
         Node::Repeat { node, min, max, .. } => {
             if *min == 0 {
                 Info::Match(Query::All)
@@ -234,14 +234,19 @@ pub fn eval(q: &Query, idx: &Segment) -> Option<Vec<u32>> {
             order.sort_by_key(|q| cost(q, idx));
             let mut acc: Option<Vec<u32>> = None;
             for q in order {
-                if let Some(l) = eval(q, idx) {
-                    acc = Some(match acc {
-                        None => l,
-                        Some(a) => intersect(&a, &l),
-                    });
-                    if acc.as_ref().map(|a| a.is_empty()).unwrap_or(false) {
-                        break;
+                match (q, &mut acc) {
+                    (Query::Tri(t), Some(a)) => idx.intersect_into(*t, a),
+                    _ => {
+                        if let Some(l) = eval(q, idx) {
+                            acc = Some(match acc {
+                                None => l,
+                                Some(a) => intersect(&a, &l),
+                            });
+                        }
                     }
+                }
+                if acc.as_ref().map(|a| a.is_empty()).unwrap_or(false) {
+                    break;
                 }
             }
             acc
@@ -251,9 +256,11 @@ pub fn eval(q: &Query, idx: &Segment) -> Option<Vec<u32>> {
             for q in qs {
                 match eval(q, idx) {
                     None => return None,
-                    Some(l) => acc = union(&acc, &l),
+                    Some(l) => acc.extend_from_slice(&l),
                 }
             }
+            acc.sort_unstable();
+            acc.dedup();
             Some(acc)
         }
     }
@@ -282,27 +289,6 @@ fn intersect(a: &[u32], b: &[u32]) -> Vec<u32> {
             j += 1;
         }
     }
-    out
-}
-
-fn union(a: &[u32], b: &[u32]) -> Vec<u32> {
-    let (mut i, mut j) = (0, 0);
-    let mut out = Vec::with_capacity(a.len() + b.len());
-    while i < a.len() && j < b.len() {
-        if a[i] < b[j] {
-            out.push(a[i]);
-            i += 1;
-        } else if a[i] > b[j] {
-            out.push(b[j]);
-            j += 1;
-        } else {
-            out.push(a[i]);
-            i += 1;
-            j += 1;
-        }
-    }
-    out.extend_from_slice(&a[i..]);
-    out.extend_from_slice(&b[j..]);
     out
 }
 

@@ -132,6 +132,11 @@ impl Root {
         }
 
         let t = Instant::now();
+        for (p, _) in &mine {
+            if let Some(parent) = p.parent() {
+                self.filter.children.remove(parent);
+            }
+        }
         let mut upsert: BTreeSet<PathBuf> = BTreeSet::new();
         let mut tomb: BTreeSet<String> = BTreeSet::new();
         for (p, created) in mine {
@@ -140,28 +145,41 @@ impl Root {
                 continue;
             }
             match std::fs::symlink_metadata(p) {
-                Ok(m) if m.is_file() => {
-                    if self.filter.allowed(p) && self.stale(&rel, &m) {
-                        upsert.insert(p.clone());
+                Ok(m) if m.is_file() && crate::store::exact_case_exists(p) => {
+                    let pre = format!("{rel}/");
+                    tomb.extend(self.live.keys().filter(|k| k.starts_with(&pre)).cloned());
+                    if self.filter.allowed(p) {
+                        if self.stale(&rel, &m) {
+                            upsert.insert(p.clone());
+                        }
+                    } else if self.live.contains_key(&rel) {
+                        tomb.insert(rel);
                     }
                 }
-                Ok(m) if m.is_dir() => {
-                    if created && self.filter.allowed(p) {
-                        for (r, size, mtime) in scan::stat_walk(&self.store.cfg, p) {
-                            if self.live.get(&r) != Some(&(size, mtime)) {
-                                upsert.insert(root.join(&r));
+                Ok(m) if m.is_dir() && crate::store::exact_case_exists(p) => {
+                    if self.live.contains_key(&rel) {
+                        tomb.insert(rel.clone());
+                    }
+                    if created {
+                        let pre = format!("{rel}/");
+                        let mut seen: HashSet<String> = HashSet::new();
+                        if self.filter.allowed(p) {
+                            for (r, size, mtime) in scan::stat_walk(&self.store.cfg, p) {
+                                seen.insert(r.clone());
+                                if self.live.get(&r) != Some(&(size, mtime)) {
+                                    upsert.insert(root.join(&r));
+                                }
                             }
                         }
+                        tomb.extend(self.live.keys().filter(|k| k.starts_with(&pre) && !seen.contains(*k)).cloned());
                     }
                 }
-                Ok(_) => {}
-                Err(_) => {
+                _ => {
                     if self.live.contains_key(&rel) {
-                        tomb.insert(rel);
-                    } else {
-                        let pre = format!("{rel}/");
-                        tomb.extend(self.live.keys().filter(|k| k.starts_with(&pre)).cloned());
+                        tomb.insert(rel.clone());
                     }
+                    let pre = format!("{rel}/");
+                    tomb.extend(self.live.keys().filter(|k| k.starts_with(&pre)).cloned());
                 }
             }
         }
@@ -233,7 +251,8 @@ fn add_content(sd: &Path, watcher: &mut notify::RecommendedWatcher, roots: &mut 
         }
     }
     let filter = Filter::new(store.cfg.clone());
-    let mut r = Root { store, live: HashMap::new(), filter, _lock: lock };
+    let live = store.live();
+    let mut r = Root { store, live, filter, _lock: lock };
     if let Err(e) = r.reconcile() {
         eprintln!("gpp: {e:#}");
     }

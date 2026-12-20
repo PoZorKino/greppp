@@ -18,6 +18,10 @@ pub enum Inst {
     Look(Look),
     Backref { group: usize, ci: bool },
     Around { sub: usize, ahead: bool, negate: bool, back: Option<usize> },
+    LoopEnter(usize),
+    LoopCheck(usize, usize),
+    CutEnter(usize),
+    Cut(usize),
     Match,
 }
 
@@ -25,13 +29,33 @@ pub struct Prog {
     pub(super) cache_id: u64,
     pub(super) runs: Option<Box<super::runs::Program>>,
     pub insts: Vec<Inst>,
+    join: Vec<bool>,
     pub subs: Vec<Prog>,
     pub memo: bool,
     pub slots: usize,
+    loops: usize,
+    cuts: usize,
     pub(super) first: Option<Box<[bool; 256]>>,
     retry: Option<Box<[bool; 256]>>,
     delimiter: Option<u8>,
     prefix: Option<memchr::memmem::Finder<'static>>,
+}
+
+fn join_points(insts: &[Inst]) -> Vec<bool> {
+    let mut join = vec![false; insts.len()];
+    for i in insts {
+        match i {
+            Inst::Split(a, b) => {
+                if *a < join.len() { join[*a] = true; }
+                if *b < join.len() { join[*b] = true; }
+            }
+            Inst::Jmp(a) => {
+                if *a < join.len() { join[*a] = true; }
+            }
+            _ => {}
+        }
+    }
+    join
 }
 
 impl Prog {
@@ -45,6 +69,18 @@ struct C<'a> {
     insts: Vec<Inst>,
     subs: Vec<Prog>,
     line: bool,
+    need_guards: bool,
+    loops: usize,
+    cuts: usize,
+}
+
+fn node_uses_caps(n: &Node) -> bool {
+    match n {
+        Node::Backref { .. } | Node::Around { .. } | Node::Atomic(_) => true,
+        Node::Group { node, .. } | Node::Repeat { node, .. } => node_uses_caps(node),
+        Node::Concat(v) | Node::Alt(v) => v.iter().any(node_uses_caps),
+        _ => false,
+    }
 }
 
 pub(super) fn class_inst(r: &Ranges) -> Inst {
@@ -67,7 +103,7 @@ fn max_len(n: &Node) -> Option<usize> {
     Some(match n {
         Node::Empty | Node::Look(_) | Node::Around { .. } => 0,
         Node::Lit { .. } | Node::Class(_) | Node::Any { .. } => 4,
-        Node::Group { node, .. } => max_len(node)?,
+        Node::Group { node, .. } | Node::Atomic(node) => max_len(node)?,
         Node::Concat(v) => v.iter().try_fold(0usize, |n, x| n.checked_add(max_len(x)?))?,
         Node::Alt(v) => v.iter().map(max_len).collect::<Option<Vec<_>>>()?.into_iter().max().unwrap_or(0),
         Node::Repeat { node, max, .. } => max_len(node)?.checked_mul((*max)? as usize)?,
@@ -164,10 +200,27 @@ impl<'a> C<'a> {
                 }
                 match max {
                     None => {
+                        let guard = self.need_guards && super::min_bytes(node) == 0;
                         let split = self.push(Inst::Split(0, 0))?;
+                        let loop_id = if guard {
+                            let id = self.loops;
+                            self.loops += 1;
+                            self.push(Inst::LoopEnter(id))?;
+                            Some(id)
+                        } else {
+                            None
+                        };
                         self.emit(node)?;
+                        let check_pc = if let Some(id) = loop_id {
+                            Some(self.push(Inst::LoopCheck(id, 0))?)
+                        } else {
+                            None
+                        };
                         self.push(Inst::Jmp(split))?;
                         let end = self.insts.len();
+                        if let (Some(id), Some(pc)) = (loop_id, check_pc) {
+                            self.insts[pc] = Inst::LoopCheck(id, end);
+                        }
                         self.insts[split] = if *greedy { Inst::Split(split + 1, end) } else { Inst::Split(end, split + 1) };
                     }
                     Some(m) => {
@@ -187,14 +240,23 @@ impl<'a> C<'a> {
                 self.push(Inst::Backref { group: *group, ci: *ci })?;
             }
             Node::Around { node, ahead, negate } => {
-                let mut c = C { classes: Vec::new(), insts: Vec::new(), subs: Vec::new(), line: self.line };
+                let need_guards = node_uses_caps(node);
+                let mut c = C { classes: Vec::new(), insts: Vec::new(), subs: Vec::new(), line: self.line, need_guards, loops: 0, cuts: 0 };
                 c.emit(node)?;
                 c.insts.push(Inst::Match);
+                let join = join_points(&c.insts);
                 let memo = !uses_caps(&c.insts, &c.subs);
-                let sub = Prog { cache_id: 0, runs: None, insts: c.insts, subs: c.subs, memo, slots: 2, first: None, retry: None, delimiter: None, prefix: None };
+                let sub = Prog { cache_id: 0, runs: None, insts: c.insts, join, subs: c.subs, memo, slots: 2, loops: c.loops, cuts: c.cuts, first: None, retry: None, delimiter: None, prefix: None };
                 self.subs.push(sub);
                 let back = if *ahead { None } else { max_len(node) };
                 self.push(Inst::Around { sub: self.subs.len() - 1, ahead: *ahead, negate: *negate, back })?;
+            }
+            Node::Atomic(node) => {
+                let id = self.cuts;
+                self.cuts += 1;
+                self.push(Inst::CutEnter(id))?;
+                self.emit(node)?;
+                self.push(Inst::Cut(id))?;
             }
         }
         Ok(())
@@ -202,7 +264,7 @@ impl<'a> C<'a> {
 }
 
 fn uses_caps(insts: &[Inst], subs: &[Prog]) -> bool {
-    insts.iter().any(|i| matches!(i, Inst::Backref { .. } | Inst::Around { .. })) || subs.iter().any(|p| uses_caps(&p.insts, &p.subs))
+    insts.iter().any(|i| matches!(i, Inst::Backref { .. } | Inst::Around { .. } | Inst::CutEnter(_) | Inst::Cut(_))) || subs.iter().any(|p| uses_caps(&p.insts, &p.subs))
 }
 
 fn run_delimiter(node: &Node) -> Option<u8> {
@@ -271,7 +333,11 @@ fn first_bytes(insts: &[Inst], interior: bool) -> Option<Box<[bool; 256]>> {
             }
             Inst::Jmp(a) => stack.push(*a),
             Inst::Look(Look::StartLine | Look::StartText) if interior => {}
-            Inst::Save(_) | Inst::Look(_) | Inst::Around { .. } => stack.push(pc + 1),
+            Inst::Save(_) | Inst::Look(_) | Inst::Around { .. } | Inst::LoopEnter(_) | Inst::CutEnter(_) | Inst::Cut(_) => stack.push(pc + 1),
+            Inst::LoopCheck(_, end) => {
+                stack.push(pc + 1);
+                stack.push(*end);
+            }
             Inst::Backref { .. } | Inst::Match => return None,
         }
     }
@@ -287,7 +353,8 @@ fn lead(c: u32) -> u8 {
 }
 
 pub fn compile(n: &Node, groups: usize, line: bool) -> Result<Prog, String> {
-    let mut c = C { classes: Vec::new(), insts: Vec::new(), subs: Vec::new(), line };
+    let need_guards = node_uses_caps(n);
+    let mut c = C { classes: Vec::new(), insts: Vec::new(), subs: Vec::new(), line, need_guards, loops: 0, cuts: 0 };
     c.push(Inst::Save(0))?;
     c.emit(n)?;
     c.push(Inst::Save(1))?;
@@ -304,7 +371,8 @@ pub fn compile(n: &Node, groups: usize, line: bool) -> Result<Prog, String> {
         _ => None,
     }).collect();
     let prefix = (bytes.len() >= 2).then(|| memchr::memmem::Finder::new(&bytes).into_owned());
-    Ok(Prog { cache_id: 0, runs: None, insts: c.insts, subs: c.subs, memo, slots: (groups + 1) * 2, first, retry, delimiter: memo.then(|| run_delimiter(n)).flatten(), prefix })
+    let join = join_points(&c.insts);
+    Ok(Prog { cache_id: 0, runs: None, insts: c.insts, join, subs: c.subs, memo, slots: (groups + 1) * 2, loops: c.loops, cuts: c.cuts, first, retry, delimiter: memo.then(|| run_delimiter(n)).flatten(), prefix })
 }
 
 #[inline]
@@ -386,6 +454,8 @@ pub(super) fn look(l: Look, h: &[u8], i: usize) -> bool {
 enum Job {
     Go(usize, usize),
     Restore(usize, Option<usize>),
+    RestoreLoop(usize, Option<usize>),
+    RestoreCut(usize, usize),
 }
 
 #[derive(Default)]
@@ -393,6 +463,30 @@ struct Scratch {
     visited: Vec<u64>,
     stack: Vec<Job>,
     caps: Vec<Option<usize>>,
+    loops: Vec<Option<usize>>,
+    cuts: Vec<usize>,
+}
+
+fn eq_fold(pat: &[u8], hay: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    let mut j = 0;
+    while i < pat.len() {
+        let Some((c1, l1)) = decode(pat, i) else {
+            if j < hay.len() && pat[i].eq_ignore_ascii_case(&hay[j]) {
+                i += 1;
+                j += 1;
+                continue;
+            }
+            return None;
+        };
+        let (c2, l2) = decode(hay, j)?;
+        if c1 != c2 && !class::fold_variants(c1).contains(&c2) {
+            return None;
+        }
+        i += l1;
+        j += l2;
+    }
+    Some(j)
 }
 
 thread_local! {
@@ -431,23 +525,33 @@ impl Run<'_> {
                     sc.caps[slot] = old;
                     continue;
                 }
+                Job::RestoreLoop(id, old) => {
+                    sc.loops[id] = old;
+                    continue;
+                }
+                Job::RestoreCut(id, old) => {
+                    sc.cuts[id] = old;
+                    continue;
+                }
                 Job::Go(pc, pos) => (pc, pos),
             };
             loop {
                 if self.memo {
-                    let k = (pos - self.base).saturating_mul(insts.len()).saturating_add(pc);
-                    if self.bounded && (k >= 1 << 25 || sc.stack.len() >= 65536) {
-                        self.restart = true;
-                        return false;
+                    if self.prog.join[pc] {
+                        let k = (pos - self.base).saturating_mul(insts.len()).saturating_add(pc);
+                        if self.bounded && (k >= 1 << 25 || sc.stack.len() >= 65536) {
+                            self.restart = true;
+                            return false;
+                        }
+                        let (w, bit) = (k >> 6, 1u64 << (k & 63));
+                        if w >= sc.visited.len() {
+                            sc.visited.resize((w + 1).next_multiple_of(16), 0);
+                        }
+                        if sc.visited[w] & bit != 0 {
+                            break;
+                        }
+                        sc.visited[w] |= bit;
                     }
-                    let (w, bit) = (k >> 6, 1u64 << (k & 63));
-                    if w >= sc.visited.len() {
-                        sc.visited.resize((w + 1).next_multiple_of(16), 0);
-                    }
-                    if sc.visited[w] & bit != 0 {
-                        break;
-                    }
-                    sc.visited[w] |= bit;
                 } else {
                     self.steps += 1;
                     if self.steps > STEP_LIMIT {
@@ -523,13 +627,50 @@ impl Run<'_> {
                     Inst::Backref { group, ci } => {
                         let (Some(Some(a)), Some(Some(b))) = (sc.caps.get(2 * group), sc.caps.get(2 * group + 1)) else { break };
                         let (a, b) = (*a, *b);
-                        let n = b - a;
-                        if pos + n <= h.len() && (if *ci { h[a..b].eq_ignore_ascii_case(&h[pos..pos + n]) } else { h[a..b] == h[pos..pos + n] }) {
+                        let Some(n) = b.checked_sub(a) else { break };
+                        if *ci {
+                            if let Some(m) = eq_fold(&h[a..b], &h[pos..]) {
+                                pc += 1;
+                                pos += m;
+                                continue;
+                            }
+                        } else if pos + n <= h.len() && h[a..b] == h[pos..pos + n] {
                             pc += 1;
                             pos += n;
                             continue;
                         }
                         break;
+                    }
+                    Inst::LoopEnter(id) => {
+                        sc.stack.push(Job::RestoreLoop(*id, sc.loops[*id]));
+                        sc.loops[*id] = Some(pos);
+                        pc += 1;
+                    }
+                    Inst::LoopCheck(id, end) => {
+                        if sc.loops[*id] == Some(pos) {
+                            pc = *end;
+                        } else {
+                            pc += 1;
+                        }
+                    }
+                    Inst::CutEnter(id) => {
+                        sc.stack.push(Job::RestoreCut(*id, sc.cuts[*id]));
+                        sc.cuts[*id] = sc.stack.len();
+                        pc += 1;
+                    }
+                    Inst::Cut(id) => {
+                        let mark = sc.cuts[*id];
+                        let mut w = mark;
+                        for r in mark..sc.stack.len() {
+                            if !matches!(sc.stack[r], Job::Go(..)) {
+                                if w != r {
+                                    sc.stack.swap(w, r);
+                                }
+                                w += 1;
+                            }
+                        }
+                        sc.stack.truncate(w);
+                        pc += 1;
                     }
                     Inst::Around { sub, ahead, negate, back } => {
                         let sub = &self.prog.subs[*sub];
@@ -572,6 +713,8 @@ impl Run<'_> {
 fn sub_match(prog: &Prog, h: &[u8], s: usize, must_end: Option<usize>, caps: &[Option<usize>]) -> Option<Vec<Option<usize>>> {
     let mut sc = Scratch::default();
     sc.caps = caps.to_vec();
+    sc.loops.resize(prog.loops, None);
+    sc.cuts.resize(prog.cuts, 0);
     let width = h.len() - s + 1;
     let bits = width.saturating_mul(prog.insts.len());
     let memo = prog.memo && bits <= MEMO_BITS;
@@ -646,6 +789,10 @@ fn execute<const BOOLEAN: bool>(prog: &Prog, hay: &[u8], start: usize, out: &mut
             sc.caps.clear();
             sc.caps.resize(if prog.memo { out.len() } else { prog.slots.max(out.len()) }, None);
         }
+        sc.loops.clear();
+        sc.loops.resize(prog.loops, None);
+        sc.cuts.clear();
+        sc.cuts.resize(prog.cuts, 0);
         let base = first + skip;
         sc.visited.clear();
         let mut run = Run {

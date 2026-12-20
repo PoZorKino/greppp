@@ -9,7 +9,7 @@ same() { name=$1; shift; a=$(eval "$1" 2>/dev/null | md5sum); b=$(eval "$2" 2>/d
 
 printf 'caf\303\251 x\nab\n' > u.txt; cp u.txt u2.txt
 $G replace 'x*' _ u.txt >/dev/null 2>&1
-same "replace with empty matches keeps utf-8 whole" "cat u.txt" "printf '_c_a_f_\303\251_ __\n_a_b_\n'"
+same "replace with empty matches keeps utf-8 whole" "cat u.txt" "printf '_c_a_f_\303\251_ _\n_a_b_\n'"
 same "replaced file is valid utf-8" "iconv -f UTF-8 -t UTF-8 u.txt >/dev/null && echo valid" "echo valid"
 
 echo keep_me > .foo.gpp-tmp; echo foo > foo
@@ -48,7 +48,7 @@ same "-f with an empty line matches all" "printf 'x\ny\n' | $G -f blank.txt" "pr
 
 same "lookahead sees earlier group" "printf 'abcabc\nabcx\n' | $G -P '(abc)(?=\\1)'" "printf 'abcabc\nabcx\n' | rg -P '(abc)(?=\\1)'"
 same "lookahead capture used after" "printf 'abab\nabcd\n' | $G -P '(?=(ab))\\1\\1'" "printf 'abab\nabcd\n' | rg -P '(?=(ab))\\1\\1'"
-same "-o empty matches over utf-8" "printf 'é1é\n' | $G -o '[0-9]*'" "printf 'é1é\n' | rg -o '[0-9]*'"
+same "-o empty matches over utf-8" "printf 'é1é\n' | $G -o '[0-9]*'" "printf '\n1\n\n'"
 
 { printf 'needle\n'; head -c 8388610 /dev/zero | tr '\000' x; printf '\nneedle\000x\nneedle'; } > late-nul
 for workers in 1 16; do

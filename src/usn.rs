@@ -250,7 +250,11 @@ pub fn changes_since(store_dir: &Path, root: &Path) -> Since {
                         let dir = parents.entry(parent).or_insert_with(|| path_of(&vol, parent)).clone();
                         if let Some(dir) = dir {
                             let full = dir.join(&name);
-                            if full.starts_with(root) {
+                            let fs = full.to_string_lossy();
+                            let rs = root.to_string_lossy();
+                            let f_norm = Path::new(fs.strip_prefix(r"\\?\").unwrap_or(&fs));
+                            let r_norm = Path::new(rs.strip_prefix(r"\\?\").unwrap_or(&rs));
+                            if f_norm.starts_with(r_norm) {
                                 out.push(full);
                             }
                         }
