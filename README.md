@@ -2,9 +2,9 @@
 
 # greppp
 
-indexed grep, file finder, and replace. `gpp` builds a trigram index under the hood so searches can skip files that cannot match. Output follows `rg` (checked by `tests/parity.sh`).
+`gpp` searches file contents, finds files by name, and replaces text. It uses a trigram index to skip files that cannot match. `tests/parity.sh` compares search output with `rg`, including line numbers with `-n`.
 
-first search in a folder runs a normal scan and indexes in the background. after that a watcher daemon keeps it up to date (`GPP_NO_DAEMON=1` disables it). `~` and `/` are never auto-indexed.
+The first search in an unindexed folder scans files and builds the index in the background. A daemon keeps the index up to date unless you set `GPP_NO_DAEMON=1`. `gpp` never auto-indexes `~` or `/`.
 
 ```sh
 gpp 'sendRequest\(.*TL_'
@@ -74,10 +74,12 @@ Search, replacement and `find --regex` use the same built-in engine. It supports
 
 Use `-P` or `--strict-regex` to reject invalid or unsupported search expressions. By default, searches warn and retry them as literal text. Replacement and filename regexes always reject invalid patterns. Empty matches advance by Unicode character to keep UTF-8 intact.
 
-Linux uses inotify and periodically reconciles directory contents. Other systems poll for updates. The names index includes hidden and ignored entries. Content indexing reads local `.gitignore`, `.ignore` and root `.git/info/exclude` rules. The glob implementation covers common cases and has differences from Git for nested wildcards and escaped patterns.
+Linux uses inotify and periodically reconciles directory contents. If the daemon reaches `fs.inotify.max_user_watches`, it rescans every 30 seconds. Other systems poll for updates. The names index includes hidden and ignored entries. Content indexing reads local `.gitignore`, `.ignore` and root `.git/info/exclude` rules. The glob implementation covers common cases and has differences from Git for nested wildcards and escaped patterns.
 
 ## Limitations
 
+- Patterns without a required three-character literal, such as `a.*b` and `\w+`, need a full scan. Large generated files can contain most trigrams and turn up as candidates for many searches.
+- Unicode script classes such as `\p{Greek}` are unsupported.
 - Inverted searches, alternatives without a required prefix, binary files and non-ASCII files may need a full scan. Large files above `--max-filesize-mb` are searched without a trigram filter.
 - `--mem-mb` controls the SQLite page cache and indexing batch size. It is not a hard process memory limit. Search and replacement can hold a whole file and its matches in memory. Set `GPP_THREADS` to override the default worker count (1–32).
 - Replacement writes a new file in the same directory and renames it over the original. It preserves ordinary permission bits. Hard links, ownership, ACLs and extended attributes may change.
