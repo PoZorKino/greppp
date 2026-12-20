@@ -1,21 +1,18 @@
 #include "match.h"
 
 static GString *expression(bool fixed) {
-    GString *pat = g_string_new(opt.word ? "(?<!\\w)(?:" : "");
+    GString *pat = g_string_new(NULL);
     each (i, opt.patterns) {
         if (i) {
             g_string_append_c(pat, '|');
         }
         const char *p = item(opt.patterns, i);
         if (fixed) {
-            g_autofree char *lit = g_regex_escape_string(p, -1);
+            g_autofree char *lit = rx_escape(p);
             g_string_append(pat, lit);
         } else {
             g_string_append(pat, p);
         }
-    }
-    if (opt.word) {
-        g_string_append(pat, ")(?!\\w)");
     }
     return pat;
 }
@@ -110,22 +107,6 @@ static char **plan(bool fixed, char **required) {
     return (char **)g_ptr_array_free(g_steal_pointer(&parts), false);
 }
 
-static pcre2_code *compile_pattern(const char *pattern, uint32_t flags, int *err, size_t *offset) {
-    pcre2_compile_context *context = pcre2_compile_context_create(NULL);
-    if (!context) {
-        fail("out of memory");
-    }
-#ifdef PCRE2_EXTRA_ASCII_POSIX
-    if (!opt.pcre) {
-        pcre2_set_compile_extra_options(context, PCRE2_EXTRA_ASCII_POSIX);
-    }
-#endif
-    pcre2_code *code =
-        pcre2_compile((PCRE2_SPTR)pattern, PCRE2_ZERO_TERMINATED, flags, err, offset, context);
-    pcre2_compile_context_free(context);
-    return code;
-}
-
 // Keep the line-counting semantics of -U for expressions known to stay on
 // a single line. Unknown escapes and extended constructs need the full input.
 static bool needs_buffer(const char *pattern, bool fixed) {
@@ -179,6 +160,7 @@ Matcher compile(void) {
             opt.smart = false;
         }
     }
+    bool fold = opt.icase || opt.smart;
     for (;;) {
         g_autoptr(GString) pat = expression(fixed);
         const char *p = pat->str;
@@ -187,39 +169,27 @@ Matcher compile(void) {
             p += 5;
         }
         m.across = needs_buffer(p, fixed);
-        uint32_t flags = m.bytes ? 0 : PCRE2_UTF | PCRE2_UCP | PCRE2_MATCH_INVALID_UTF;
-        if (opt.icase || opt.smart) {
-            flags |= PCRE2_CASELESS;
-        }
-        if (m.across) {
-            flags |= PCRE2_MULTILINE;
-        }
-        int error;
-        size_t offset;
-        m.code = compile_pattern(p, flags, &error, &offset);
-        if (m.code) {
+        m.rx = rx_compile(p, fold, m.bytes, opt.word);
+        if (m.rx) {
             m.pattern = g_strdup(p);
-            m.flags = flags;
             break;
         }
-        if (fixed || opt.pcre || opt.cmd == REPLACE) {
-            unsigned char msg[256];
-            pcre2_get_error_message(error, msg, sizeof(msg));
-            fail("regex at byte %zu: %s", offset, msg);
+        if (fixed || opt.strict_regex || opt.cmd == REPLACE) {
+            fail("invalid or unsupported regex: %s", p);
         }
         fprintf(stderr, "gpp: not a valid regex, searching it as plain text (-F)\n");
         fixed = true;
     }
     m.literals.alternatives = plan(fixed, &m.literals.required);
     if (!m.across) {
-        m.filter = make_filter(m.literals.alternatives, m.flags & PCRE2_CASELESS);
+        m.filter = make_filter(m.literals.alternatives, fold);
         if (m.literals.required && strlen(m.literals.required) >= m.filter.len) {
             char *other[] = {m.literals.required, NULL};
-            m.filter = make_filter(other, m.flags & PCRE2_CASELESS);
+            m.filter = make_filter(other, fold);
         }
         if (m.filter.text && eq(m.pattern, m.filter.text)) {
             m.filter.exact = true;
-        } else if (m.filter.text && !m.filter.folded && m.literals.alternatives[1] &&
+        } else if (!opt.word && m.filter.text && !m.filter.folded && m.literals.alternatives[1] &&
                    !strchr(m.pattern, '\n')) {
             g_autofree char *joined = g_strjoinv("|", m.literals.alternatives);
             if (eq(joined, m.pattern)) {
@@ -241,80 +211,43 @@ Matcher compile(void) {
             }
         }
     }
-    if (!m.across && !m.filter.len && !fixed && !opt.invert && !(m.flags & PCRE2_CASELESS)) {
+    if (!m.across && !m.filter.len && !fixed && !opt.word && !opt.invert && !fold) {
         m.filter = range_filter(m.pattern);
     }
+    if (opt.word) {
+        m.filter.exact = false;
+    }
     if (!m.across && !m.filter.len && !opt.invert) {
-        uint32_t type = 0, c = 0;
-        pcre2_pattern_info(m.code, PCRE2_INFO_LASTCODETYPE, &type);
-        pcre2_pattern_info(m.code, PCRE2_INFO_LASTCODEUNIT, &c);
-        if (type == 1 && c && c < 128 && !g_ascii_isalnum(c) && !g_ascii_isspace(c)) {
+        unsigned c = rx_required(m.rx);
+        if (c && c < 128 && !g_ascii_isalnum(c) && !g_ascii_isspace(c)) {
             m.filter.required = c;
             m.filter.len = 1;
         }
     }
-    pcre2_jit_compile(m.code, PCRE2_JIT_COMPLETE);
     return worker_matcher(&m);
 }
 
 // Only the compiled code and pattern are shared between workers.
 Matcher worker_matcher(const Matcher *source) {
     Matcher m = *source;
-    m.data = pcre2_match_data_create_from_pattern(m.code, NULL);
-    m.context = NULL;
-    m.stack = NULL;
-    if (!m.data) {
-        fail("out of memory");
-    }
+    m.scratch = rx_worker(m.rx);
     return m;
 }
 
 void free_worker(Matcher *m) {
-    pcre2_jit_stack_free(m->stack);
-    pcre2_match_context_free(m->context);
-    pcre2_match_data_free(m->data);
+    rx_release(m->scratch);
 }
 
 void free_matcher(Matcher *m) {
     free_worker(m);
-    pcre2_code_free(m->code);
+    rx_free(m->rx);
     g_strfreev(m->literals.alternatives);
     g_free(m->filter.choices);
     g_free(m->literals.required);
     g_free(m->pattern);
 }
 
-// DFA mode can prove a negative without exploring exponentially many
-// backtracking paths. It cannot supply ordered captures for a positive hit.
-static bool rejects(Matcher *m, const char *data, size_t len, size_t pos) {
-    if (!m->bytes && !g_utf8_validate(data, len, NULL)) {
-        return false;
-    }
-    // Nested repetitions can exhaust even the DFA workspace. For a simple
-    // mandatory trailing class, first check just that class at the line end.
-    const char *tail = strrchr(m->pattern, '[');
-    if (tail && g_str_has_suffix(tail, "]$") && !strpbrk(m->pattern, "\\|?*") &&
-        !strstr(m->pattern, "(*") && !m->across && !(m->flags & PCRE2_CASELESS) &&
-        g_str_is_ascii(tail) && strchr(tail, ']') == tail + strlen(tail) - 2 &&
-        !strpbrk(tail, "^:-") && len && data[len - 1] != '\n' && data[len - 1] &&
-        !memchr(tail + 1, data[len - 1], strlen(tail) - 3)) {
-        return true;
-    }
-    int err;
-    size_t offset;
-    pcre2_code *dfa =
-        compile_pattern(m->pattern, m->flags & ~PCRE2_MATCH_INVALID_UTF, &err, &offset);
-    if (!dfa) {
-        return false;
-    }
-    int workspace[4096];
-    int rc = pcre2_dfa_match(dfa, (PCRE2_SPTR)data, len, pos, PCRE2_DFA_SHORTEST, m->data, NULL,
-                             workspace, G_N_ELEMENTS(workspace));
-    pcre2_code_free(dfa);
-    return rc == PCRE2_ERROR_NOMATCH;
-}
-
-static GString *expand(Matcher *m, const char *data, size_t *ov) {
+static GString *expand(Matcher *m, const char *data, const size_t *ov) {
     const char *p = opt.replacement;
     if (opt.fixed && opt.cmd == REPLACE) {
         return g_string_new(p);
@@ -352,39 +285,27 @@ static GString *expand(Matcher *m, const char *data, size_t *ov) {
         char *tail;
         int64_t i = g_ascii_strtoll(key, &tail, 10);
         if (*tail) {
-            i = pcre2_substring_number_from_name(m->code, (PCRE2_SPTR)key);
+            i = rx_group(m->rx, key);
         }
-        if (i >= 0 && i < pcre2_get_ovector_count(m->data) && ov[i * 2] != PCRE2_UNSET) {
+        unsigned groups = rx_groups(m->rx);
+        if (i >= 0 && i < groups && ov[i * 2] != SIZE_MAX) {
             g_string_append_len(out, data + ov[i * 2], ov[i * 2 + 1] - ov[i * 2]);
         }
     }
     return out;
 }
 
+bool line_matches(Matcher *m, const char *data, size_t len) {
+    return rx_test(m->scratch, data, len);
+}
+
 void matches(Matcher *m, GArray *hits, const char *data, size_t len, size_t offset, bool first) {
     size_t pos = 0, last = SIZE_MAX;
     while (pos <= len) {
-        int rc = pcre2_match(m->code, (PCRE2_SPTR)data, len, pos, 0, m->data, m->context);
-        if (rc == PCRE2_ERROR_JIT_STACKLIMIT && !m->stack) {
-            m->context = pcre2_match_context_create(NULL);
-            m->stack = pcre2_jit_stack_create(32768, 128 << 20, NULL);
-            if (!m->context || !m->stack) {
-                fail("out of memory");
-            }
-            pcre2_jit_stack_assign(m->context, NULL, m->stack);
-            continue;
-        }
-        if (rc == PCRE2_ERROR_NOMATCH) {
+        const size_t *ov = rx_find(m->scratch, data, len, pos);
+        if (!ov) {
             break;
         }
-        if ((rc == PCRE2_ERROR_JIT_STACKLIMIT || rc == PCRE2_ERROR_MATCHLIMIT) &&
-            rejects(m, data, len, pos)) {
-            break;
-        }
-        if (rc < 0) {
-            fail("PCRE2 matching failed (%d)", rc);
-        }
-        size_t *ov = pcre2_get_ovector_pointer(m->data);
         size_t a = ov[0], b = ov[1];
         if (a > b || b > len) {
             fail("invalid match span");

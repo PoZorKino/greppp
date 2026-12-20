@@ -1,5 +1,6 @@
 #pragma once
 #include "gpp.h"
+#include "regex.h"
 
 typedef struct {
     size_t start, end;
@@ -28,12 +29,9 @@ typedef struct {
 } Filter;
 
 typedef struct {
-    pcre2_code *code;
-    pcre2_match_data *data;
-    pcre2_match_context *context;
-    pcre2_jit_stack *stack;
+    Rx *rx;
+    RxScratch *scratch;
     char *pattern;
-    uint32_t flags;
     bool across, bytes;
     Literals literals;
     Filter filter;
@@ -48,6 +46,7 @@ const char *candidate_line(const Filter *filter, const char *data, size_t len, u
                            bool *certain);
 
 Matcher compile(void);
+bool line_matches(Matcher *m, const char *data, size_t len);
 Matcher worker_matcher(const Matcher *source);
 void free_worker(Matcher *m);
 void free_matcher(Matcher *m);

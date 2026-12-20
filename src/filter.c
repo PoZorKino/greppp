@@ -398,8 +398,7 @@ const char *candidate_line(const Filter *f, const char *data, size_t len, unsign
         }
         *certain = true;
     }
-    // Check the terminator of a required property run before invoking
-    // PCRE2. Let PCRE2 decide whenever a non-ASCII character is involved.
+    // Leave non-ASCII property runs to the full Unicode matcher.
     if (f->delimiter) {
         const char *end = data + len;
         while (hit) {

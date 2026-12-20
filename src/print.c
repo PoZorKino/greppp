@@ -192,8 +192,7 @@ static void scan_chunk(unsigned i, Split *split, Matcher *m) {
     bool numbered = opt.numbers && !opt.count;
     const char *counted = p;
     bool skip = filter_safe(&m->filter, p, end - p);
-    size_t jit = 0;
-    pcre2_pattern_info(m->code, PCRE2_INFO_JITSIZE, &jit);
+
     while (p < end && chunk->count < opt.limit) {
         bool certain = false;
         if (skip) {
@@ -205,15 +204,7 @@ static void scan_chunk(unsigned i, Split *split, Matcher *m) {
         }
         const char *nl = memchr(p, '\n', end - p);
         size_t n = (nl ? nl : end) - p;
-        int rc = certain ? 1
-                 : jit   ? pcre2_jit_match(m->code, (PCRE2_SPTR)p, n, 0, 0, m->data, m->context)
-                         : pcre2_match(m->code, (PCRE2_SPTR)p, n, 0, 0, m->data, m->context);
-        bool hit = rc >= 0;
-        if (rc < 0 && rc != PCRE2_ERROR_NOMATCH) {
-            g_autoptr(GArray) hits = g_array_new(false, false, sizeof(Match));
-            matches(m, hits, p, n, 0, true);
-            hit = hits->len > 0;
-        }
+        bool hit = certain || line_matches(m, p, n);
         if (hit != opt.invert) {
             chunk->count++;
             if (!opt.count) {
@@ -353,7 +344,15 @@ bool print_matches(Matcher *m, const char *name, const char *data, size_t len, b
         size_t end = nl ? (size_t)(nl - data) + 1 : len;
         Line line = {.start = start, .end = end, .first = next, .number = ++number};
         if (!m->across) {
-            matches(m, hits, data + start, end - start - (nl != NULL), start, simple);
+            size_t n = end - start - (nl != NULL);
+            if (simple) {
+                if (line_matches(m, data + start, n)) {
+                    Match selected = {.start = start, .end = start + n};
+                    g_array_append_val(hits, selected);
+                }
+            } else {
+                matches(m, hits, data + start, n, start, false);
+            }
         }
         while (next < hits->len) {
             Match h = g_array_index(hits, Match, next);

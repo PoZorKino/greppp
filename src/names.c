@@ -1,4 +1,5 @@
 #include "segment.h"
+#include "regex.h"
 #include <inttypes.h>
 #include <math.h>
 
@@ -37,7 +38,7 @@ static int64_t quantity(const char *arg, bool age) {
 }
 
 static Filters filters(void) {
-    Filters f = {.words = g_ptr_array_new_with_free_func((GDestroyNotify)g_regex_unref)};
+    Filters f = {.words = g_ptr_array_new_with_free_func((GDestroyNotify)rx_free)};
     if (opt.cmd == DU) {
         return f;
     }
@@ -64,12 +65,10 @@ static Filters filters(void) {
             f.required |= letters(word);
         }
         f.fold[i] = !upper(word);
-        g_autofree char *pattern = opt.regex ? g_strdup(word) : g_regex_escape_string(word, -1);
-        g_autoptr(GError) error = NULL;
-        GRegex *re = g_regex_new(pattern, G_REGEX_OPTIMIZE | (upper(word) ? 0 : G_REGEX_CASELESS),
-                                 0, &error);
+        g_autofree char *pattern = opt.regex ? g_strdup(word) : rx_escape(word);
+        Rx *re = rx_compile(pattern, f.fold[i], false, false);
         if (!re) {
-            fail("%s", error->message);
+            fail("invalid or unsupported filename regex: %s", word);
         }
         g_ptr_array_add(f.words, re);
     }
@@ -95,13 +94,21 @@ static bool matches_ext(const char *name) {
     return false;
 }
 
-static bool folded_contains(const char *s, const char *needle, GRegex *fallback) {
+static bool name_matches(RxScratch *worker, const char *name) {
+    size_t n = strlen(name);
+    if (memchr(name, '\n', n)) {
+        return rx_find(worker, name, n, 0) != NULL;
+    }
+    return rx_test(worker, name, n);
+}
+
+static bool folded_contains(const char *s, const char *needle, RxScratch *fallback) {
     if (!*needle) {
         return true;
     }
     for (; *s; s++) {
         if ((unsigned char)*s >= 128) {
-            return g_regex_match(fallback, s, 0, NULL);
+            return name_matches(fallback, s);
         }
         if (g_ascii_tolower(*s) != *needle) {
             continue;
@@ -117,7 +124,8 @@ static bool folded_contains(const char *s, const char *needle, GRegex *fallback)
     return false;
 }
 
-static bool accept(Filters *f, const char *path, char kind, int64_t size, int64_t mtime) {
+static bool accept(Filters *f, RxScratch **workers, const char *path, char kind, int64_t size,
+                   int64_t mtime) {
     if (f->kind && f->kind != kind) {
         return false;
     }
@@ -134,10 +142,10 @@ static bool accept(Filters *f, const char *path, char kind, int64_t size, int64_
     each (i, f->words) {
         const char *word = item(opt.paths, i);
         const char *hay = opt.path || strchr(word, '/') ? path : name;
-        GRegex *re = g_ptr_array_index(f->words, i);
+        RxScratch *re = workers[i];
         bool hit = f->literal[i]
                        ? (f->fold[i] ? folded_contains(hay, word, re) : strstr(hay, word) != NULL)
-                       : g_regex_match(re, hay, 0, NULL);
+                       : name_matches(re, hay);
         if (!hit) {
             return false;
         }
@@ -234,6 +242,10 @@ typedef struct {
 static void find_block(unsigned i, void *data) {
     FindBlock *b = (FindBlock *)data + i;
     const Segment *s = b->seg;
+    g_autofree RxScratch **workers = g_new(RxScratch *, b->filters->words->len);
+    each (j, b->filters->words) {
+        workers[j] = rx_worker(g_ptr_array_index(b->filters->words, j));
+    }
     if (!opt.count) {
         b->rows = g_ptr_array_new();
     }
@@ -261,7 +273,7 @@ static void find_block(unsigned i, void *data) {
                 continue;
             }
             int64_t time = d->mtime / 1000000000;
-            if (!accept(b->filters, file + b->skip, d->kind, d->size, time)) {
+            if (!accept(b->filters, workers, file + b->skip, d->kind, d->size, time)) {
                 continue;
             }
             b->count++;
@@ -271,6 +283,9 @@ static void find_block(unsigned i, void *data) {
                 g_ptr_array_add(b->rows, r);
             }
         }
+    }
+    each (j, b->filters->words) {
+        rx_release(workers[j]);
     }
 }
 

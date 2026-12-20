@@ -17,15 +17,15 @@ gpp fsmonitor --install
 
 ## install
 
-Build with a C11 compiler, Make, pkg-config, GLib 2.68+, SQLite 3.24+ and PCRE2 10.34+ (8-bit library). On Debian or Ubuntu, install the dependencies and build from the repository root.
+Build with a C11 compiler, Make, pkg-config, GLib 2.68+ and SQLite 3.24+. On Debian or Ubuntu, install the dependencies and build from the repository root.
 
 ```sh
-sudo apt install build-essential pkg-config libglib2.0-dev libsqlite3-dev libpcre2-dev
+sudo apt install build-essential pkg-config libglib2.0-dev libsqlite3-dev
 make -j
 make install PREFIX="$HOME/.local"
 ```
 
-The executable is `target/release/gpp`. Run `make check` with Python 3 and ripgrep installed. On macOS, install `glib pcre2 sqlite pkg-config` with Homebrew. On Windows, build under Cygwin with GCC, Make, pkg-config, libglib2.0-devel, libsqlite3-devel and libpcre2-devel. NTFS refreshes can use an existing USN journal when accessible.
+The executable is `target/release/gpp`. Run `make check` with Python 3 and ripgrep installed. On macOS, install `glib sqlite pkg-config` with Homebrew. On Windows, build under Cygwin with GCC, Make, pkg-config, libglib2.0-devel and libsqlite3-devel. NTFS refreshes can use an existing USN journal when accessible.
 
 On Linux, `make` defaults to `FAST_LINK=1` for lower startup overhead. This builds a static position-independent executable and requires a compiler supporting `-static-pie`, static libc and the archives listed by `pkg-config --static`. Rebuild after updating libraries. Use `make FAST_LINK=0` for shared libraries, the default on other platforms.
 
@@ -66,7 +66,11 @@ The C implementation stores roots and segment IDs in `index-v3.sqlite3`. Memory-
 
 Stop the previous daemon before switching versions. The new cache builds alongside earlier Rust and C indexes. Run `gpp index DIR` again with any custom settings. `gpp forget --all` removes the current version's indexes. To reclaim space from earlier versions, use the corresponding older binary to forget its indexes.
 
-For supported patterns, gpp intersects file lists for required trigrams and combines candidates from literal alternatives. It scans candidate lines with AVX2 on supported x86-64 CPUs and portable C elsewhere. The parallel single-file scanner can confirm exact literal hits and some ASCII property matches directly. PCRE2 verifies other candidates and handles captures, Unicode, lookarounds and backreferences. Invalid search patterns fall back to literal text unless `-P` is given. Invalid replacement patterns fail before any writes. Empty matches advance by Unicode character to keep UTF-8 intact.
+For supported patterns, gpp intersects file lists for required trigrams and combines candidates from literal alternatives. It scans candidate lines with AVX2 on supported x86-64 CPUs and portable C elsewhere. The parallel single-file scanner can confirm exact literal hits and some ASCII property matches directly. The built-in C regex engine handles regular expressions, Unicode classes, word boundaries, named captures and replacements. For line searches it checks likely positions first, then uses a lazy DFA for ambiguous patterns. An ordered Thompson VM finds match spans and captures in branch priority order. Each search worker has its own matching state.
+
+Search, replacement and `find --regex` use the same built-in engine. It supports lookahead, fixed-width lookbehind, numbered and named backreferences, atomic groups and possessive quantifiers. These features use bounded backtracking. If the work limit is exceeded, gpp reports an error and exits with status 2.
+
+Use `-P` or `--strict-regex` to reject invalid or unsupported search expressions. By default, searches warn and retry them as literal text. Replacement and filename regexes always reject invalid patterns. Empty matches advance by Unicode character to keep UTF-8 intact.
 
 Linux uses inotify and periodically reconciles directory contents. Other systems poll for updates. The names index includes hidden and ignored entries. Content indexing reads local `.gitignore`, `.ignore` and root `.git/info/exclude` rules. The glob implementation covers common cases and has differences from Git for nested wildcards and escaped patterns.
 
@@ -77,7 +81,7 @@ Linux uses inotify and periodically reconciles directory contents. Other systems
 - Replacement writes a new file in the same directory and renames it over the original. It preserves ordinary permission bits. Hard links, ownership, ACLs and extended attributes may change.
 - The binary name `gpp` clashes with the gpp preprocessor package on some distros.
 
-See the [C and Rust comparison](tools/matcher-bench/parity.md) and [matcher benchmarks](tools/matcher-bench/README.md) for reproducible checks.
+See the [C and Rust comparison](tools/matcher-bench/parity.md) and [regex engine measurements](tools/matcher-bench/engine.md) for reproducible checks.
 
 ## ai usage policy
 

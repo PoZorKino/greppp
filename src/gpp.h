@@ -1,6 +1,4 @@
 #pragma once
-#define PCRE2_CODE_UNIT_WIDTH 8
-#include <pcre2.h>
 #include <glib.h>
 #include <sqlite3.h>
 #include <stdio.h>
@@ -21,8 +19,8 @@ typedef struct {
     Command cmd;
     GPtrArray *patterns, *paths, *globs, *types, *exclude, *extensions;
     char *replacement, *encoding, *pre, *sort, *dir, *size, *changed;
-    bool text, icase, smart, fixed, word, pcre, multi, invert, files_only, count, only, quiet,
-        files;
+    bool text, icase, smart, fixed, word, strict_regex, multi, invert, files_only, count, only,
+        quiet, files;
     bool numbers, heading, json, fresh, stats, color, dry, hidden, no_ignore, full, all, stdin_used;
     bool everywhere, path, regex, reverse, details, absolute, bytes, apparent, install, uninstall,
         hook;

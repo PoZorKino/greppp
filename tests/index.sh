@@ -28,6 +28,14 @@ test "$("$G" -l alpha . | wc -l)" -eq 2
 "$G" find --fresh -t f -x c -c | grep -qx 2
 test "$("$G" find --in sub -c)" = 1
 test "$("$G" find --in sub -E -t f -x c -c)" = 2
+test "$("$G" find --regex -c '^a(?=\.c$)')" = 1
+test "$("$G" find --regex -c '^[ab]\.(c|txt)$')" = 2
+if "$G" --strict-regex '(' sub/a.c >/dev/null 2>&1; then
+    echo "invalid strict expression accepted" >&2
+    exit 1
+else
+    test "$?" = 2
+fi
 "$G" forget sub
 test "$("$G" list | wc -l)" -eq 1
 "$G" forget --all

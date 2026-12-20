@@ -20,7 +20,7 @@ static void help(void) {
          "  gpp fsmonitor --install [--hook] | --uninstall\n\n"
          "Search and replace\n"
          "  -i ignore case   -S smart case   -w whole word   -F fixed strings\n"
-         "  -P strict PCRE2  -U multiline    -g GLOB         -t TYPE   -T TYPE to exclude\n"
+         "  -P strict regex  -U multiline    -g GLOB         -t TYPE   -T TYPE to exclude\n"
          "Search\n"
          "  -e PATTERN   -f FILE   -a text   -E ENCODING   --pre COMMAND   -v invert\n"
          "  -n/-N line numbers   -H/-I filenames   -l matching files   -c count   -q quiet\n"
@@ -120,7 +120,7 @@ static const Flag flags[] = {{"help", "srifdlatm", 'h', 0},
                              {"smart-case", "sr", 'S', 0},
                              {"fixed-strings", "sr", 'F', 0},
                              {"word-regexp", "sr", 'w', 0},
-                             {"pcre2", "sr", 'P', 0},
+                             {"strict-regex", "sr", 'P', 0},
                              {"multiline", "sr", 'U', 0},
                              {"invert-match", "s", 'v', 0},
                              {"files-with-matches", "s", 'l', 0},
@@ -230,7 +230,7 @@ static void parse(int argc, char **argv) {
             opt.word = true;
             break;
         case 'P':
-            opt.pcre = true;
+            opt.strict_regex = true;
             break;
         case 'U':
             opt.multi = true;
