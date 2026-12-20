@@ -133,6 +133,28 @@ impl Out {
     }
 
     fn search(&self, re: &Regex, src: Src) {
+        #[cfg(unix)]
+        if let Src::Explicit(full) = src {
+            let o = &self.o;
+            if o.count && !o.quiet && !o.files_only && !o.json && o.pre.is_none() && o.encoding.is_none() {
+                let fast = Opts { text: true, ..o.clone() };
+                if let Some(n) = grep::count_file(&fast, re, full) {
+                    let shown = match &self.cwd {
+                        Some(c) => full.strip_prefix(c).unwrap_or(full),
+                        None => full,
+                    };
+                    let name = self.names.then(|| shown.as_os_str().as_encoded_bytes());
+                    let (buf, hit) = grep::count_output(&fast, name, n);
+                    if hit {
+                        self.hits.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if !buf.is_empty() {
+                        self.emit(&buf);
+                    }
+                    return;
+                }
+            }
+        }
         let (data, shown) = match src {
             Src::Stdin => (grep::load(&self.o, None), None),
             Src::File(full) | Src::Explicit(full) => {

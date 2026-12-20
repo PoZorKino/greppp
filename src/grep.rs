@@ -297,33 +297,60 @@ fn count_block(o: &Opts, re: &Regex, data: &[u8]) -> Option<u64> {
 const BLOCK: usize = 256 * 1024;
 
 fn count_large(o: &Opts, re: &Regex, data: &[u8]) -> Option<u64> {
-    use rayon::prelude::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    let blocks = data.len().div_ceil(BLOCK);
-    let count = |index: usize| {
-        let mut start = index * BLOCK;
-        let mut end = (start + BLOCK).min(data.len());
-        if start != 0 && data[start - 1] != b'\n' {
-            let Some(i) = memchr::memchr(b'\n', &data[start..end]) else { return Some(0) };
-            start += i + 1;
-            if start == end { return Some(0); }
-        }
-        if end < data.len() && data[end - 1] != b'\n' {
-            end = (line_end(data, end) + 1).min(data.len());
-        }
-        count_block(o, re, &data[start..end])
-    };
-    let workers = crate::scan::threads().max(1).min(blocks);
+    let workers = crate::scan::threads().max(1);
     if workers <= 1 {
-        return (0..blocks).map(count).sum();
+        let blocks = data.len().div_ceil(BLOCK);
+        return (0..blocks).map(|index| {
+            let Some((start, end)) = block_range(data, index) else { return Some(0) };
+            count_block(o, re, &data[start..end])
+        }).sum();
     }
-    if workers >= rayon::current_num_threads() {
-        return (0..blocks).into_par_iter().map(count).sum();
+    let chunk = BLOCK;
+    let chunks = data.len().div_ceil(chunk);
+    let workers = workers.min(chunks);
+    let next = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+    let mut totals = vec![0u64; workers];
+    std::thread::scope(|s| {
+        for slot in &mut totals {
+            s.spawn(|| {
+                let mut sum = 0u64;
+                loop {
+                    if aborted.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= chunks {
+                        break;
+                    }
+                    let mut start = index * chunk;
+                    let mut end = (start + chunk).min(data.len());
+                    if start != 0 && data[start - 1] != b'\n' {
+                        let Some(i) = memchr::memchr(b'\n', &data[start..end]) else { continue };
+                        start += i + 1;
+                        if start == end { continue; }
+                    }
+                    if end < data.len() && data[end - 1] != b'\n' {
+                        end = (line_end(data, end) + 1).min(data.len());
+                    }
+                    match count_block(o, re, &data[start..end]) {
+                        Some(n) => sum += n,
+                        None => {
+                            aborted.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                }
+                *slot = sum;
+            });
+        }
+    });
+    if aborted.load(Ordering::Relaxed) {
+        return None;
     }
-    let group = blocks.div_ceil(workers);
-    (0..workers).into_par_iter().map(|i| {
-        (i * group..((i + 1) * group).min(blocks)).map(count).sum::<Option<u64>>()
-    }).sum()
+    Some(totals.into_iter().sum())
 }
 
 #[inline]
@@ -672,7 +699,113 @@ impl Printer<'_> {
     }
 }
 
-fn count_output(o: &Opts, path: Option<&[u8]>, n: u64) -> (Vec<u8>, bool) {
+#[cfg(unix)]
+pub fn count_file(o: &Opts, re: &Regex, path: &Path) -> Option<u64> {
+    use std::os::unix::fs::FileExt;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    if o.pre.is_some() || o.encoding.is_some() || o.max_count.is_some() || o.multiline {
+        return None;
+    }
+    let f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len() as usize;
+    if len < 8 << 20 {
+        return None;
+    }
+    let mut bom = [0u8; 3];
+    if f.read_at(&mut bom, 0).ok()? >= 2 {
+        if bom.starts_with(&[0xFF, 0xFE]) || bom.starts_with(&[0xFE, 0xFF]) || bom == [0xEF, 0xBB, 0xBF] {
+            return None;
+        }
+    }
+    let workers = crate::scan::threads().max(1);
+    if workers <= 1 {
+        return None;
+    }
+    let chunk = BLOCK;
+    let chunks = len.div_ceil(chunk);
+    let workers = workers.min(chunks);
+    let next = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+    let mut totals = vec![0u64; workers];
+    let read_exact_at = |buf: &mut [u8], mut off: usize| -> Option<()> {
+        let mut done = 0;
+        while done < buf.len() {
+            let n = f.read_at(&mut buf[done..], off as u64).ok()?;
+            if n == 0 {
+                return None;
+            }
+            done += n;
+            off += n;
+        }
+        Some(())
+    };
+    std::thread::scope(|s| {
+        for slot in &mut totals {
+            s.spawn(|| {
+                let mut sum = 0u64;
+                let mut buf = Vec::with_capacity(chunk + 4096);
+                loop {
+                    if aborted.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= chunks {
+                        break;
+                    }
+                    let raw_start = index * chunk;
+                    let raw_end = (raw_start + chunk).min(len);
+                    let lead = usize::from(raw_start > 0);
+                    let need = lead + (raw_end - raw_start);
+                    buf.resize(need, 0);
+                    if read_exact_at(&mut buf, raw_start - lead).is_none() {
+                        aborted.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    let mut start = lead;
+                    if lead == 1 && buf[0] != b'\n' {
+                        let Some(i) = memchr::memchr(b'\n', &buf[lead..]) else { continue };
+                        start = lead + i + 1;
+                        if start == buf.len() {
+                            continue;
+                        }
+                    }
+                    let mut file_end = raw_end;
+                    if file_end < len && *buf.last().unwrap() != b'\n' {
+                        let mut tail = [0u8; 4096];
+                        while file_end < len {
+                            let take = (len - file_end).min(tail.len());
+                            if read_exact_at(&mut tail[..take], file_end).is_none() {
+                                aborted.store(true, Ordering::Relaxed);
+                                return;
+                            }
+                            if let Some(i) = memchr::memchr(b'\n', &tail[..take]) {
+                                buf.extend_from_slice(&tail[..i + 1]);
+                                break;
+                            }
+                            buf.extend_from_slice(&tail[..take]);
+                            file_end += take;
+                        }
+                    }
+                    match count_block(o, re, &buf[start..]) {
+                        Some(n) => sum += n,
+                        None => {
+                            aborted.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                }
+                *slot = sum;
+            });
+        }
+    });
+    if aborted.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some(totals.into_iter().sum())
+}
+
+pub fn count_output(o: &Opts, path: Option<&[u8]>, n: u64) -> (Vec<u8>, bool) {
     if n == 0 && !o.json { return (Vec::new(), false); }
     let mut out = Vec::new();
     if let Some(pth) = path {
@@ -738,12 +871,71 @@ unsafe fn numbered_literal(p: &mut Printer<'_>, data: &[u8], lit: &[u8]) -> Opti
     Some(())
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+unsafe fn numbered_pair(p: &mut Printer<'_>, data: &[u8], [a, aw]: [u8; 2], [b, bw]: [u8; 2], ascii: bool) -> Option<()> {
+    use std::arch::x86_64::*;
+
+    let va = _mm256_set1_epi8(a as i8);
+    let vaw = _mm256_set1_epi8(aw as i8);
+    let vb = _mm256_set1_epi8(b as i8);
+    let vbw = _mm256_set1_epi8(bw as i8);
+    let lf = _mm256_set1_epi8(b'\n' as i8);
+    let zero = _mm256_setzero_si256();
+    let mut lineno = 1u64;
+    let mut resume = 0;
+    let mut at = 0;
+    let text = p.o.text;
+    let mut candidate = |i: usize, number: u64, resume: &mut usize| {
+        if i < *resume { return; }
+        let start = line_start(data, i);
+        let end = line_end(data, i);
+        *resume = end + 1;
+        if p.re.is_match(&data[start..end]) {
+            p.line(data, start, end, number, true);
+        }
+    };
+    while data.len().saturating_sub(at) >= 33 {
+        let x = _mm256_loadu_si256(data[at..].as_ptr().cast());
+        let y = _mm256_loadu_si256(data[at + 1..].as_ptr().cast());
+        let ox = _mm256_sub_epi8(x, va);
+        let oy = _mm256_sub_epi8(y, vb);
+        let mx = _mm256_cmpeq_epi8(ox, _mm256_min_epu8(ox, vaw));
+        let my = _mm256_cmpeq_epi8(oy, _mm256_min_epu8(oy, vbw));
+        let both = _mm256_and_si256(mx, my);
+        let mut hits = _mm256_movemask_epi8(if ascii { both } else { _mm256_or_si256(x, both) }) as u32;
+        let lines = _mm256_movemask_epi8(_mm256_cmpeq_epi8(x, lf)) as u32;
+        if !text && _mm256_movemask_epi8(_mm256_cmpeq_epi8(x, zero)) != 0 {
+            return None;
+        }
+        while hits != 0 && at + 32 > resume {
+            let k = hits.trailing_zeros();
+            candidate(at + k as usize, lineno + (lines & ((1 << k) - 1)).count_ones() as u64, &mut resume);
+            hits &= hits - 1;
+        }
+        lineno += lines.count_ones() as u64;
+        at += 32;
+    }
+    for i in at..data.len() {
+        if !text && data[i] == 0 { return None; }
+        if (!ascii && data[i] >= 128) || (i + 1 < data.len() && data[i].wrapping_sub(a) <= aw && data[i + 1].wrapping_sub(b) <= bw) {
+            candidate(i, lineno, &mut resume);
+        }
+        lineno += (data[i] == b'\n') as u64;
+    }
+    Some(())
+}
+
 fn print_blocks(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> Option<(Vec<u8>, bool)> {
     let mut p = Printer { o, re, path, out: Vec::new(), header_done: false };
     #[cfg(target_arch = "x86_64")]
     if o.line_number && !o.invert && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("popcnt") {
         if let Some(lit) = re.required_bytes() {
             unsafe { numbered_literal(&mut p, data, lit)?; }
+            return Some((p.out, p.header_done));
+        }
+        if let Some((a, b, ascii)) = re.required_pair() {
+            unsafe { numbered_pair(&mut p, data, a, b, ascii)?; }
             return Some((p.out, p.header_done));
         }
     }

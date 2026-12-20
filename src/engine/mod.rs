@@ -221,7 +221,7 @@ fn shared_prefix(lits: &[Literal]) -> Option<memchr::memmem::Finder<'static>> {
 enum LineFilter {
     Suffix(memchr::memmem::Finder<'static>),
     EndByte(u8),
-    Pair([u8; 2], [u8; 2]),
+    Pair([u8; 2], [u8; 2], bool),
 }
 
 impl LineFilter {
@@ -230,11 +230,11 @@ impl LineFilter {
             if lits[0].bytes.len() != 1 { return None; }
             let Node::Concat(items) = node else { return None };
             return items.windows(2).filter_map(|pair| {
-                let a = Self::range(&pair[0])?;
-                let b = Self::range(&pair[1])?;
-                Some((a, b))
-            }).min_by_key(|(a, b)| (a[1] as u16 + 1) * (b[1] as u16 + 1))
-                .map(|(a, b)| Self::Pair(a, b));
+                let (a, aa) = Self::range(&pair[0])?;
+                let (b, ba) = Self::range(&pair[1])?;
+                Some((a, b, aa && ba))
+            }).min_by_key(|&(a, b, _)| Self::weight(a) * Self::weight(b))
+                .map(|(a, b, ascii)| Self::Pair(a, b, ascii));
         }
         if let Node::Concat(items) = node {
             if let Some(Node::Lit { c, ci: false }) = items.last() {
@@ -251,29 +251,71 @@ impl LineFilter {
         Some(Self::Suffix(memchr::memmem::Finder::new(suffix).into_owned()))
     }
 
-    fn range(n: &Node) -> Option<[u8; 2]> {
+    fn weight([lo, w]: [u8; 2]) -> u32 {
+        if w > 0 {
+            return (w as u32 + 1) * 8;
+        }
+        match lo {
+            b'_' | b'.' | b'-' | b'/' | b',' | b'(' | b')' | b';' | b':' | b'*' | b'=' => 8,
+            b'[' | b']' | b'{' | b'}' | b'<' | b'>' | b'"' | b'\'' | b'&' | b'|' | b'+' => 4,
+            _ => 1,
+        }
+    }
+
+    fn range(n: &Node) -> Option<([u8; 2], bool)> {
         let n = match n {
             Node::Repeat { node, min: 1.., .. } => node.as_ref(),
             other => other,
         };
         match n {
-            Node::Lit { c, ci: false } if c.is_ascii_punctuation() => Some([*c as u8, 0]),
+            Node::Lit { c, ci: false } if c.is_ascii_punctuation() => Some(([*c as u8, 0], true)),
             Node::Class(r) => {
                 let &(lo, hi) = r.first()?;
                 if hi >= 128 || (lo..=hi).contains(&10) || r.get(1).is_some_and(|x| x.0 < 128) { return None; }
-                Some([lo as u8, (hi - lo) as u8])
+                Some(([lo as u8, (hi - lo) as u8], r.len() == 1))
             }
             _ => None,
         }
     }
 
-    fn pair(hay: &[u8], [a, aw]: [u8; 2], [b, bw]: [u8; 2]) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn pair_avx2(hay: &[u8], [a, aw]: [u8; 2], [b, bw]: [u8; 2], ascii: bool) -> Option<usize> {
+        use std::arch::x86_64::*;
+        let va = _mm256_set1_epi8(a as i8);
+        let vaw = _mm256_set1_epi8(aw as i8);
+        let vb = _mm256_set1_epi8(b as i8);
+        let vbw = _mm256_set1_epi8(bw as i8);
+        let mut at = 0;
+        while hay.len().saturating_sub(at) >= 33 {
+            let x = _mm256_loadu_si256(hay[at..].as_ptr().cast());
+            let y = _mm256_loadu_si256(hay[at + 1..].as_ptr().cast());
+            let ox = _mm256_sub_epi8(x, va);
+            let oy = _mm256_sub_epi8(y, vb);
+            let mx = _mm256_cmpeq_epi8(ox, _mm256_min_epu8(ox, vaw));
+            let my = _mm256_cmpeq_epi8(oy, _mm256_min_epu8(oy, vbw));
+            let both = _mm256_and_si256(mx, my);
+            let mask = _mm256_movemask_epi8(if ascii { both } else { _mm256_or_si256(x, both) });
+            if mask != 0 {
+                return Some(at + mask.trailing_zeros() as usize);
+            }
+            at += 32;
+        }
+        hay[at..].windows(2).position(|w| (!ascii && w[0] >= 128) ||
+            w[0].wrapping_sub(a) <= aw && w[1].wrapping_sub(b) <= bw).map(|i| at + i)
+    }
+
+    fn pair(hay: &[u8], [a, aw]: [u8; 2], [b, bw]: [u8; 2], ascii: bool) -> Option<usize> {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && hay.len() >= 33 {
+            return unsafe { Self::pair_avx2(hay, [a, aw], [b, bw], ascii) };
+        }
         #[cfg(not(target_arch = "x86_64"))]
         let at = 0;
         #[cfg(target_arch = "x86_64")]
         let mut at = 0;
         #[cfg(target_arch = "x86_64")]
-        while hay.len() - at >= 17 {
+        while hay.len().saturating_sub(at) >= 17 {
             use std::arch::x86_64::*;
             let mask = unsafe {
                 let x = _mm_loadu_si128(hay[at..].as_ptr().cast());
@@ -283,12 +325,12 @@ impl LineFilter {
                     _mm_cmpeq_epi8(off, _mm_min_epu8(off, _mm_set1_epi8(width as i8)))
                 };
                 let both = _mm_and_si128(within(x, a, aw), within(y, b, bw));
-                _mm_movemask_epi8(_mm_or_si128(x, both))
+                _mm_movemask_epi8(if ascii { both } else { _mm_or_si128(x, both) })
             };
             if mask != 0 { return Some(at + mask.trailing_zeros() as usize); }
             at += 16;
         }
-        hay[at..].windows(2).position(|w| w[0] >= 128 ||
+        hay[at..].windows(2).position(|w| (!ascii && w[0] >= 128) ||
             w[0].wrapping_sub(a) <= aw && w[1].wrapping_sub(b) <= bw).map(|i| at + i)
     }
 }
@@ -452,7 +494,7 @@ impl LineScan<'_> {
         }
         if let Some(filter) = &self.re.line_filter {
             let suffix = match filter {
-                LineFilter::Pair(a, b) => return LineFilter::pair(hay.get(from..)?, *a, *b).map(|i| from + i),
+                LineFilter::Pair(a, b, ascii) => return LineFilter::pair(hay.get(from..)?, *a, *b, *ascii).map(|i| from + i),
                 LineFilter::EndByte(b) => return memchr::memchr(*b, hay.get(from..)?).map(|i| from + i),
                 LineFilter::Suffix(f) => f,
             };
@@ -852,6 +894,15 @@ impl Regex {
         let [lit] = self.literal.as_deref()? else { return None };
         (!lit.ci && (4..=32).contains(&lit.bytes.len()) && self.folded.is_none()
             && !lit.bytes.contains(&b'\n')).then_some(&lit.bytes)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub fn required_pair(&self) -> Option<([u8; 2], [u8; 2], bool)> {
+        if self.folded.is_some() { return None; }
+        match self.line_filter {
+            Some(LineFilter::Pair(a, b, ascii)) => Some((a, b, ascii)),
+            _ => None,
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
