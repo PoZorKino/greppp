@@ -95,12 +95,29 @@ fn fnv(s: &str) -> u64 {
     h
 }
 
+pub fn exact_case_exists(p: &Path) -> bool {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let Some(name) = p.file_name() else { return true };
+        let Some(parent) = p.parent() else { return true };
+        let Ok(rd) = std::fs::read_dir(parent) else { return true };
+        return rd.flatten().any(|e| e.file_name() == name);
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = p;
+        true
+    }
+}
+
 pub fn store_dir(root: &Path) -> PathBuf {
-    cache_dir().join(format!("{:016x}", fnv(&root.to_string_lossy())))
+    let s = root.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    cache_dir().join(format!("{:016x}", fnv(s)))
 }
 
 pub fn find(target: &Path) -> Option<PathBuf> {
-    target.ancestors().find(|p| store_dir(p).join("MANIFEST").is_file()).map(Path::to_path_buf)
+    target.ancestors().find(|p| store_dir(p).join("MANIFEST").is_file()).map(|p| plain(p.to_path_buf()))
 }
 
 const BUILDING: &str = "building";
@@ -584,7 +601,9 @@ impl Store {
                 continue;
             }
             match std::fs::symlink_metadata(&p) {
-                Ok(m) if m.is_file() => {
+                Ok(m) if m.is_file() && exact_case_exists(&p) => {
+                    let pre = format!("{rel}/");
+                    tomb.extend(live.keys().filter(|k| k.starts_with(&pre)).cloned());
                     if filter.allowed(&p) {
                         match live.get(&rel) {
                             Some(&(sz, mt)) if sz == m.len() && mt == scan::mtime_of(&m) => {}
@@ -597,11 +616,19 @@ impl Store {
                                 upsert.insert(p);
                             }
                         }
+                    } else if live.contains_key(&rel) {
+                        tomb.insert(rel);
                     }
                 }
-                Ok(m) if m.is_dir() => {
+                Ok(m) if m.is_dir() && exact_case_exists(&p) => {
+                    if live.contains_key(&rel) {
+                        tomb.insert(rel.clone());
+                    }
+                    let pre = format!("{rel}/");
+                    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
                     if filter.allowed(&p) {
                         for (r, sz, mt) in scan::stat_walk(&self.cfg, &p) {
+                            seen.insert(r.clone());
                             match live.get(&r) {
                                 Some(&v) if v == (sz, mt) => {}
                                 Some(_) => {
@@ -615,15 +642,14 @@ impl Store {
                             }
                         }
                     }
+                    tomb.extend(live.keys().filter(|k| k.starts_with(&pre) && !seen.contains(*k)).cloned());
                 }
-                Ok(_) => {}
-                Err(_) => {
+                _ => {
                     if live.contains_key(&rel) {
-                        tomb.insert(rel);
-                    } else {
-                        let pre = format!("{rel}/");
-                        tomb.extend(live.keys().filter(|k| k.starts_with(&pre)).cloned());
+                        tomb.insert(rel.clone());
                     }
+                    let pre = format!("{rel}/");
+                    tomb.extend(live.keys().filter(|k| k.starts_with(&pre)).cloned());
                 }
             }
         }

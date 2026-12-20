@@ -69,11 +69,13 @@ pub fn names_home() -> PathBuf {
 }
 
 pub fn names_dir(root: &Path) -> PathBuf {
-    names_home().join(format!("{:016x}", fnv(&root.to_string_lossy())))
+    let s = root.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    names_home().join(format!("{:016x}", fnv(s)))
 }
 
 pub fn find_root(target: &Path) -> Option<PathBuf> {
-    target.ancestors().find(|p| names_dir(p).join("base").is_file()).map(Path::to_path_buf)
+    target.ancestors().find(|p| names_dir(p).join("base").is_file()).map(|p| crate::store::plain(p.to_path_buf()))
 }
 
 pub fn all_roots() -> Vec<PathBuf> {
@@ -403,7 +405,10 @@ impl Names {
         }
     }
 
-    pub fn compact(&self) -> Result<()> {
+    pub fn compact(self) -> Result<usize> {
+        let dir = names_dir(&self.root);
+        let lock = File::options().read(true).write(true).create(true).truncate(false).open(dir.join("write.lock"))?;
+        lock.lock()?;
         let all = Mutex::new(Vec::with_capacity(self.len()));
         self.scan(|e| {
             all.lock().unwrap().push(Entry {
@@ -415,19 +420,21 @@ impl Names {
                 path: e.path.to_vec(),
             })
         });
+        let next_gen = self.gen + 1;
+        drop(self);
         let all = all.into_inner().unwrap();
+        let count = all.len();
         let refs: Vec<EntryRef> = all.iter().map(Entry::as_ref).collect();
-        let dir = names_dir(&self.root);
-        write_base(&dir, self.gen + 1, &refs)?;
-        write_log_header(&dir, self.gen + 1)?;
-        Ok(())
+        write_base(&dir, next_gen, &refs)?;
+        write_log_header(&dir, next_gen)?;
+        Ok(count)
     }
 }
 
 pub struct Logger {
     pub root: PathBuf,
     dir: PathBuf,
-    file: File,
+    file: Option<File>,
     base_count: usize,
     _lock: File,
 }
@@ -441,13 +448,14 @@ impl Logger {
         }
         let r = build(root)?;
         let file = File::options().append(true).open(dir.join("log"))?;
-        Ok(Some(Logger { root: root.to_path_buf(), dir, file, base_count: r.entries, _lock: lock }))
+        Ok(Some(Logger { root: root.to_path_buf(), dir, file: Some(file), base_count: r.entries, _lock: lock }))
     }
 
     pub fn rebuild(&mut self) -> Result<()> {
+        self.file = None;
         let r = build(&self.root)?;
         self.base_count = r.entries;
-        self.file = File::options().append(true).open(self.dir.join("log"))?;
+        self.file = Some(File::options().append(true).open(self.dir.join("log"))?);
         Ok(())
     }
 
@@ -460,7 +468,12 @@ impl Logger {
             }
             let rel = rel_bytes(&self.root, p);
             match std::fs::symlink_metadata(p) {
-                Ok(m) => {
+                Ok(m) if crate::store::exact_case_exists(p) => {
+                    if *created {
+                        buf.push(REMOVE);
+                        put(&mut buf, &Entry { kind: FILE, ino: 0, size: 0, alloc: 0, mtime: 0, path: rel.clone() });
+                        n += 1;
+                    }
                     buf.push(UPSERT);
                     put(&mut buf, &entry_from(rel.clone(), &m));
                     n += 1;
@@ -475,23 +488,27 @@ impl Logger {
                         }
                     }
                 }
-                Err(_) => {
+                _ => {
                     buf.push(REMOVE);
                     put(&mut buf, &Entry { kind: FILE, ino: 0, size: 0, alloc: 0, mtime: 0, path: rel });
                     n += 1;
                 }
             }
         }
+        let file = match self.file.as_mut() {
+            Some(f) => f,
+            None => self.file.insert(File::options().append(true).open(self.dir.join("log"))?),
+        };
         if !buf.is_empty() {
-            self.file.write_all(&buf)?;
-            self.file.flush()?;
+            file.write_all(&buf)?;
+            file.flush()?;
         }
-        let len = self.file.seek(SeekFrom::End(0))?;
+        let len = file.seek(SeekFrom::End(0))?;
         if len > 64 << 20 || len as usize > (self.base_count.max(10_000) * 40) {
+            self.file = None;
             let names = Names::open(&self.root)?;
-            names.compact()?;
-            self.base_count = names.len();
-            self.file = File::options().append(true).open(self.dir.join("log"))?;
+            self.base_count = names.compact()?;
+            self.file = Some(File::options().append(true).open(self.dir.join("log"))?);
         }
         Ok(n)
     }

@@ -2,6 +2,8 @@ use crate::engine::Regex;
 use std::io::Read;
 use std::path::Path;
 
+#[derive(Clone)]
+#[cfg_attr(test, derive(Default))]
 pub struct Opts {
     pub text: bool,
     pub encoding: Option<&'static encoding_rs::Encoding>,
@@ -50,19 +52,17 @@ pub fn load(o: &Opts, path: Option<&Path>) -> Option<Data> {
             let f = std::fs::File::open(p).ok()?;
             let len = f.metadata().ok()?.len() as usize;
             if len >= 1 << 20 {
-                Data::Mapped(unsafe { memmap2::Mmap::map(&f).ok()? })
+                let m = unsafe { memmap2::Mmap::map(&f).ok()? };
+                #[cfg(unix)]
+                let _ = m.advise(memmap2::Advice::Sequential);
+                Data::Mapped(m)
+            } else if len == 0 {
+                let mut v = Vec::new();
+                (&f).read_to_end(&mut v).ok()?;
+                Data::Owned(v)
             } else {
-                let mut v = vec![0u8; len];
-                let mut got = 0;
-                while got < len {
-                    match (&f).read(&mut v[got..]) {
-                        Ok(0) => break,
-                        Ok(n) => got += n,
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                        Err(_) => return None,
-                    }
-                }
-                v.truncate(got);
+                let mut v = Vec::with_capacity(len);
+                (&f).read_to_end(&mut v).ok()?;
                 Data::Owned(v)
             }
         }
@@ -92,11 +92,10 @@ fn transcode(o: &Opts, raw: Data) -> Data {
 }
 
 fn binary_cut(o: &Opts, d: &[u8]) -> usize {
-    if o.text {
+    if o.text || d.len() <= CHUNK {
         return d.len();
     }
-    match memchr::memchr(0, d) {
-        Some(z) if z < CHUNK => 0,
+    match memchr::memchr(0, &d[CHUNK..]).map(|i| i + CHUNK) {
         Some(z) => memchr::memrchr(b'\n', &d[..z - z % CHUNK]).map(|i| i + 1).unwrap_or(0),
         None => d.len(),
     }
@@ -123,7 +122,7 @@ fn line_start(d: &[u8], at: usize) -> usize {
     memchr::memrchr(b'\n', &d[..at]).map(|i| i + 1).unwrap_or(0)
 }
 
-fn matched_lines(o: &Opts, re: &Regex, d: &[u8]) -> Vec<Hit> {
+fn matched_lines(o: &Opts, re: &Regex, d: &[u8], scan: Option<crate::engine::LineScan>, first: Option<usize>) -> Vec<Hit> {
     let mut out = Vec::new();
     let limit = o.max_count.unwrap_or(u64::MAX);
     if limit == 0 {
@@ -176,22 +175,77 @@ fn matched_lines(o: &Opts, re: &Regex, d: &[u8]) -> Vec<Hit> {
         }
         return out;
     }
-    if !o.invert && re.has_literal() {
-        let mut scan = re.lit_scan().unwrap();
-        let mut pos = 0;
-        while pos < d.len() {
-            let Some(i) = scan.next_at(d, pos) else { break };
+    visit_lines(o, re, d, scan, first, |hit| out.push(hit));
+    out
+}
+
+fn count_lines_in(s: &[u8]) -> u64 {
+    if s.is_empty() {
+        return 0;
+    }
+    memchr::memchr_iter(b'\n', s).count() as u64 + usize::from(*s.last().unwrap() != b'\n') as u64
+}
+
+fn emit_all_lines(d: &[u8], mut at: usize, end: usize, count: &mut u64, limit: u64, emit: &mut impl FnMut(Hit)) -> bool {
+    while at < end {
+        let le = match memchr::memchr(b'\n', &d[at..end]) {
+            Some(i) => at + i,
+            None => end,
+        };
+        emit(Hit { start: at, end: le });
+        *count += 1;
+        if *count >= limit {
+            return true;
+        }
+        at = le + 1;
+    }
+    false
+}
+
+fn visit_lines(
+    o: &Opts, re: &Regex, d: &[u8], mut scan: Option<crate::engine::LineScan>,
+    first: Option<usize>, mut emit: impl FnMut(Hit),
+) -> u64 {
+    let limit = o.max_count.unwrap_or(u64::MAX);
+    if limit == 0 { return 0; }
+    let mut count = 0;
+    if let Some(scan) = scan.as_mut() {
+        if o.invert {
+            let mut at = 0;
+            let mut candidate = first;
+            while let Some(i) = candidate.filter(|&i| i < d.len()) {
+                let ls = line_start(d, i);
+                let le = line_end(d, i);
+                if emit_all_lines(d, at, ls, &mut count, limit, &mut emit) {
+                    return count;
+                }
+                if !scan.matches_candidate(&d[ls..le]) {
+                    emit(Hit { start: ls, end: le });
+                    count += 1;
+                    if count >= limit {
+                        return count;
+                    }
+                }
+                at = (le + 1).min(d.len());
+                candidate = scan.next_at(d, le + 1);
+            }
+            emit_all_lines(d, at, d.len(), &mut count, limit, &mut emit);
+            return count;
+        }
+        let mut candidate = first;
+        while let Some(i) = candidate.filter(|&i| i < d.len()) {
             let ls = line_start(d, i);
             let le = line_end(d, i);
-            if re.find_at(&d[ls..le], 0).is_some() {
-                out.push(Hit { start: ls, end: le });
-                if out.len() as u64 >= limit {
+            if scan.matches_candidate(&d[ls..le]) {
+                emit(Hit { start: ls, end: le });
+                count += 1;
+                if count >= limit {
                     break;
                 }
             }
-            pos = le + 1;
+            candidate = scan.next_at(d, le + 1);
         }
-        return out;
+        return count;
     }
     let mut at = 0;
     while at < d.len() {
@@ -200,21 +254,94 @@ fn matched_lines(o: &Opts, re: &Regex, d: &[u8]) -> Vec<Hit> {
         let hit = if re.has_literal() && re.find_literal(line, 0) == Some(usize::MAX) {
             false
         } else {
-            re.find_at(line, 0).is_some()
+            re.is_match(line)
         };
         if hit != o.invert {
-            out.push(Hit { start: at, end: le });
-            if out.len() as u64 >= limit {
+            emit(Hit { start: at, end: le });
+            count += 1;
+            if count >= limit {
                 break;
             }
         }
         at = le + 1;
     }
-    out
+    count
 }
 
-fn json_str(out: &mut Vec<u8>, b: &[u8]) {
-    out.push(b'"');
+fn count_block(o: &Opts, re: &Regex, data: &[u8]) -> Option<u64> {
+    if !o.text && memchr::memchr(0, data).is_some() { return None; }
+    let mut scan = re.line_scan(data);
+    if o.invert && o.max_count.is_none() {
+        if let Some(scan) = scan.as_mut() {
+            let mut count = 0u64;
+            let mut at = 0usize;
+            let mut candidate = scan.next_at(data, 0);
+            while let Some(i) = candidate.filter(|&i| i < data.len()) {
+                let ls = line_start(data, i);
+                let le = line_end(data, i);
+                count += count_lines_in(&data[at..ls]);
+                if !scan.matches_candidate(&data[ls..le]) {
+                    count += 1;
+                }
+                at = (le + 1).min(data.len());
+                candidate = scan.next_at(data, le + 1);
+            }
+            count += count_lines_in(&data[at..]);
+            return Some(count);
+        }
+    }
+    let first = scan.as_mut().and_then(|s| s.next_at(data, 0));
+    Some(visit_lines(o, re, data, scan, first, |_| {}))
+}
+
+const BLOCK: usize = 256 * 1024;
+
+fn count_large(o: &Opts, re: &Regex, data: &[u8]) -> Option<u64> {
+    use rayon::prelude::*;
+
+    let blocks = data.len().div_ceil(BLOCK);
+    let count = |index: usize| {
+        let mut start = index * BLOCK;
+        let mut end = (start + BLOCK).min(data.len());
+        if start != 0 && data[start - 1] != b'\n' {
+            let Some(i) = memchr::memchr(b'\n', &data[start..end]) else { return Some(0) };
+            start += i + 1;
+            if start == end { return Some(0); }
+        }
+        if end < data.len() && data[end - 1] != b'\n' {
+            end = (line_end(data, end) + 1).min(data.len());
+        }
+        count_block(o, re, &data[start..end])
+    };
+    let workers = crate::scan::threads().max(1).min(blocks);
+    if workers <= 1 {
+        return (0..blocks).map(count).sum();
+    }
+    if workers >= rayon::current_num_threads() {
+        return (0..blocks).into_par_iter().map(count).sum();
+    }
+    let group = blocks.div_ceil(workers);
+    (0..workers).into_par_iter().map(|i| {
+        (i * group..((i + 1) * group).min(blocks)).map(count).sum::<Option<u64>>()
+    }).sum()
+}
+
+#[inline]
+fn push_u64(out: &mut Vec<u8>, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[i..]);
+}
+
+fn json_escape(out: &mut Vec<u8>, b: &[u8]) {
     for ch in String::from_utf8_lossy(b).chars() {
         match ch {
             '"' => out.extend_from_slice(b"\\\""),
@@ -229,6 +356,11 @@ fn json_str(out: &mut Vec<u8>, b: &[u8]) {
             }
         }
     }
+}
+
+fn json_str(out: &mut Vec<u8>, b: &[u8]) {
+    out.push(b'"');
+    json_escape(out, b);
     out.push(b'"');
 }
 
@@ -277,7 +409,7 @@ impl Printer<'_> {
             if self.o.color {
                 self.out.extend_from_slice(LINE.as_bytes());
             }
-            self.out.extend_from_slice(lineno.to_string().as_bytes());
+            push_u64(&mut self.out, lineno);
             if self.o.color {
                 self.out.extend_from_slice(RESET.as_bytes());
             }
@@ -285,34 +417,34 @@ impl Printer<'_> {
         }
     }
 
-    fn spans(&self, line: &[u8], eof: bool) -> Vec<(usize, usize, Vec<Option<usize>>)> {
-        let mut v = Vec::new();
-        if self.o.invert {
-            return v;
-        }
+    fn spans(&mut self, line: &[u8], mut emit: impl FnMut(&mut Self, usize, usize, &[Option<usize>])) {
+        if self.o.invert { return; }
         let mut pos = 0;
         let mut last_end: Option<usize> = None;
-        let mut caps = vec![None; self.re.slots()];
+        let mut span = [None; 2];
+        let mut groups;
+        let caps = if self.o.replace.is_some() {
+            groups = vec![None; self.re.slots()];
+            &mut groups[..]
+        } else {
+            &mut span[..]
+        };
         while pos <= line.len() {
             for c in caps.iter_mut() {
                 *c = None;
             }
-            if !self.re.captures_at_any(line, pos, &mut caps) {
+            if !self.re.captures_at(line, pos, caps) {
                 break;
             }
             let (s, e) = (caps[0].unwrap(), caps[1].unwrap());
-            if s == e && eof && s == line.len() && !line.is_empty() {
-                break;
-            }
             if s == e && last_end == Some(s) {
-                pos = s + 1;
+                pos = next_char(line, s);
                 continue;
             }
-            v.push((s, e, caps.clone()));
+            emit(self, s, e, caps);
             last_end = Some(e);
-            pos = if e > s { e } else { e + 1 };
+            pos = if e > s { e } else { next_char(line, e) };
         }
-        v
     }
 
     fn piece(&mut self, line: &[u8], s: usize, e: usize, caps: &[Option<usize>]) {
@@ -320,11 +452,7 @@ impl Printer<'_> {
             self.out.extend_from_slice(HIT.as_bytes());
         }
         match &self.o.replace {
-            Some(r) => {
-                let mut buf = Vec::new();
-                self.re.interpolate(caps, line, r, &mut buf);
-                self.out.extend_from_slice(&buf);
-            }
+            Some(r) => self.re.interpolate(caps, line, r, &mut self.out),
             None => self.out.extend_from_slice(&line[s..e]),
         }
         if self.o.color {
@@ -332,10 +460,15 @@ impl Printer<'_> {
         }
     }
 
-    fn piece_bytes(&mut self, hay: &[u8], s: usize, e: usize, caps: &[Option<usize>]) -> Vec<u8> {
-        let save = std::mem::take(&mut self.out);
-        self.piece(hay, s, e, caps);
-        std::mem::replace(&mut self.out, save)
+    fn piece_raw(&self, hay: &[u8], s: usize, e: usize, caps: &[Option<usize>]) -> Vec<u8> {
+        match &self.o.replace {
+            Some(r) => {
+                let mut buf = Vec::new();
+                self.re.interpolate(caps, hay, r, &mut buf);
+                buf
+            }
+            None => hay[s..e].to_vec(),
+        }
     }
 
     fn render_region(&mut self, d: &[u8], start: usize, end: usize) -> Vec<(u64, Vec<u8>)> {
@@ -354,11 +487,12 @@ impl Printer<'_> {
                 rows.push((first + k as u64, l.to_vec()));
             }
         };
+        let slice = &d[..(end + 1).min(d.len())];
         while pos <= end {
             for c in caps.iter_mut() {
                 *c = None;
             }
-            if !self.re.captures_at_any(&d[..(end + 1).min(d.len())], pos, &mut caps) {
+            if !self.re.captures_at(slice, pos, &mut caps) {
                 break;
             }
             let (s, e) = (caps[0].unwrap(), caps[1].unwrap());
@@ -366,24 +500,45 @@ impl Printer<'_> {
                 break;
             }
             if s == e && last_end == Some(s) {
-                pos = s + 1;
+                pos = next_char(slice, s);
                 continue;
             }
-            let piece = self.piece_bytes(d, s, e, &caps);
+            let raw = self.piece_raw(d, s, e, &caps);
             if self.o.only_matching {
                 let first = memchr::memchr_iter(b'\n', &d[start..s]).count() as u64;
-                for (k, part) in piece.split(|&b| b == b'\n').enumerate() {
+                for (k, part) in raw.split(|&b| b == b'\n').enumerate() {
                     if !part.is_empty() {
-                        rows.push((first + k as u64, part.to_vec()));
+                        let mut row = Vec::with_capacity(part.len() + 16);
+                        if self.o.color {
+                            row.extend_from_slice(HIT.as_bytes());
+                            row.extend_from_slice(part);
+                            row.extend_from_slice(RESET.as_bytes());
+                        } else {
+                            row.extend_from_slice(part);
+                        }
+                        rows.push((first + k as u64, row));
                     }
                 }
             } else {
                 text.extend_from_slice(&d[shown..s]);
-                text.extend_from_slice(&piece);
+                if self.o.color {
+                    for (k, part) in raw.split(|&b| b == b'\n').enumerate() {
+                        if k > 0 {
+                            text.push(b'\n');
+                        }
+                        if !part.is_empty() {
+                            text.extend_from_slice(HIT.as_bytes());
+                            text.extend_from_slice(part);
+                            text.extend_from_slice(RESET.as_bytes());
+                        }
+                    }
+                } else {
+                    text.extend_from_slice(&raw);
+                }
                 shown = e;
             }
             last_end = Some(e);
-            pos = if e > s { e } else { e + 1 };
+            pos = if e > s { e } else { next_char(slice, e) };
         }
         if !self.o.only_matching {
             if shown < end {
@@ -394,30 +549,86 @@ impl Printer<'_> {
         rows
     }
 
+    fn json_region(&mut self, d: &[u8], start: usize, end: usize, lineno: u64) -> usize {
+        let slice_end = if end < d.len() && d[end] == b'\n' { end + 1 } else { end.min(d.len()) };
+        let region = &d[start..slice_end];
+        let mut caps = vec![None; self.re.slots()];
+        let mut matches = Vec::new();
+        let mut pos = start;
+        let mut last_end: Option<usize> = None;
+        while pos <= end {
+            for c in caps.iter_mut() {
+                *c = None;
+            }
+            if !self.re.captures_at(&d[..slice_end], pos, &mut caps) {
+                break;
+            }
+            let (s, e) = (caps[0].unwrap(), caps[1].unwrap());
+            if s > end || (s == e && s == d.len() && d.last() == Some(&b'\n')) {
+                break;
+            }
+            if s == e && last_end == Some(s) {
+                pos = next_char(&d[..slice_end], s);
+                continue;
+            }
+            matches.push((s - start, e - start));
+            last_end = Some(e);
+            pos = if e > s { e } else { next_char(&d[..slice_end], e) };
+        }
+        let o = &mut self.out;
+        o.extend_from_slice(b"{\"type\":\"match\",\"data\":{");
+        if let Some(p) = self.path {
+            o.extend_from_slice(b"\"path\":{\"text\":");
+            json_str(o, p);
+            o.extend_from_slice(b"},");
+        }
+        o.extend_from_slice(b"\"lines\":{\"text\":");
+        json_str(o, region);
+        o.extend_from_slice(b"},\"line_number\":");
+        push_u64(o, lineno);
+        o.extend_from_slice(b",\"absolute_offset\":");
+        push_u64(o, start as u64);
+        o.extend_from_slice(b",\"submatches\":[");
+        for (k, (s, e)) in matches.into_iter().enumerate() {
+            if k > 0 {
+                o.push(b',');
+            }
+            o.extend_from_slice(b"{\"match\":{\"text\":");
+            json_str(o, &region[s..e]);
+            o.extend_from_slice(b"},\"start\":");
+            push_u64(o, s as u64);
+            o.extend_from_slice(b",\"end\":");
+            push_u64(o, e as u64);
+            o.push(b'}');
+        }
+        o.extend_from_slice(b"]}}\n");
+        let nls = memchr::memchr_iter(b'\n', &d[start..end.min(d.len())]).count();
+        nls + 1
+    }
+
     fn line(&mut self, d: &[u8], ls: usize, le: usize, lineno: u64, is_match: bool) {
         let line = &d[ls..le];
-        let eof = le == d.len();
         if self.o.json {
             self.json_line(line, ls, lineno, is_match);
             return;
         }
         self.header();
         if is_match && self.o.only_matching && !self.o.invert {
-            for (s, e, caps) in self.spans(line, eof) {
-                self.prefix(lineno, b':');
-                self.piece(line, s, e, &caps);
-                self.out.push(b'\n');
-            }
+            self.spans(line, |this, s, e, caps| {
+                this.prefix(lineno, b':');
+                this.piece(line, s, e, caps);
+                this.out.push(b'\n');
+            });
             return;
         }
         self.prefix(lineno, if is_match { b':' } else { b'-' });
         if is_match && (self.o.color || self.o.replace.is_some()) && !self.o.invert {
             let mut at = 0;
-            for (s, e, caps) in self.spans(line, eof) {
-                self.out.extend_from_slice(&line[at..s]);
-                self.piece(line, s, e, &caps);
+            self.spans(line, |this, s, e, caps| {
+                this.out.extend_from_slice(&line[at..s]);
+                this.piece(line, s, e, caps);
                 at = e;
-            }
+            });
             self.out.extend_from_slice(&line[at..]);
         } else {
             self.out.extend_from_slice(line);
@@ -426,41 +637,334 @@ impl Printer<'_> {
     }
 
     fn json_line(&mut self, line: &[u8], off: usize, lineno: u64, is_match: bool) {
-        let o = &mut Vec::new();
-        o.extend_from_slice(if is_match { b"{\"type\":\"match\",\"data\":{" } else { b"{\"type\":\"context\",\"data\":{" });
+        self.out.extend_from_slice(if is_match { b"{\"type\":\"match\",\"data\":{" } else { b"{\"type\":\"context\",\"data\":{" });
         if let Some(p) = self.path {
-            o.extend_from_slice(b"\"path\":{\"text\":");
-            json_str(o, p);
-            o.extend_from_slice(b"},");
+            self.out.extend_from_slice(b"\"path\":{\"text\":");
+            json_str(&mut self.out, p);
+            self.out.extend_from_slice(b"},");
         }
-        o.extend_from_slice(b"\"lines\":{\"text\":");
-        let mut l = line.to_vec();
-        l.push(b'\n');
-        json_str(o, &l);
-        o.extend_from_slice(format!("}},\"line_number\":{lineno},\"absolute_offset\":{off},\"submatches\":[").as_bytes());
+        self.out.extend_from_slice(b"\"lines\":{\"text\":");
+        self.out.push(b'"');
+        json_escape(&mut self.out, line);
+        self.out.extend_from_slice(b"\\n\"");
+        self.out.extend_from_slice(b"},\"line_number\":");
+        push_u64(&mut self.out, lineno);
+        self.out.extend_from_slice(b",\"absolute_offset\":");
+        push_u64(&mut self.out, off as u64);
+        self.out.extend_from_slice(b",\"submatches\":[");
         if is_match {
-            for (k, (s, e, _)) in self.spans(line, false).into_iter().enumerate() {
+            let mut k = 0;
+            self.spans(line, |this, s, e, _| {
                 if k > 0 {
-                    o.push(b',');
+                    this.out.push(b',');
                 }
-                o.extend_from_slice(b"{\"match\":{\"text\":");
-                json_str(o, &line[s..e]);
-                o.extend_from_slice(format!("}},\"start\":{s},\"end\":{e}}}").as_bytes());
-            }
+                this.out.extend_from_slice(b"{\"match\":{\"text\":");
+                json_str(&mut this.out, &line[s..e]);
+                this.out.extend_from_slice(b"},\"start\":");
+                push_u64(&mut this.out, s as u64);
+                this.out.extend_from_slice(b",\"end\":");
+                push_u64(&mut this.out, e as u64);
+                this.out.push(b'}');
+                k += 1;
+            });
         }
-        o.extend_from_slice(b"]}}\n");
-        self.out.extend_from_slice(o);
+        self.out.extend_from_slice(b"]}}\n");
     }
+}
+
+fn count_output(o: &Opts, path: Option<&[u8]>, n: u64) -> (Vec<u8>, bool) {
+    if n == 0 && !o.json { return (Vec::new(), false); }
+    let mut out = Vec::new();
+    if let Some(pth) = path {
+        if o.color {
+            out.extend_from_slice(PATH.as_bytes());
+        }
+        out.extend_from_slice(pth);
+        if o.color {
+            out.extend_from_slice(RESET.as_bytes());
+        }
+        out.push(b':');
+    }
+    out.extend_from_slice(format!("{n}\n").as_bytes());
+    (out, n > 0)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+unsafe fn numbered_literal(p: &mut Printer<'_>, data: &[u8], lit: &[u8]) -> Option<()> {
+    use std::arch::x86_64::*;
+
+    let pair = memchr::arch::all::packedpair::Pair::new(lit)?;
+    let (a, b) = (pair.index1() as usize, pair.index2() as usize);
+    let (a, b) = (a.min(b), a.max(b));
+    let left = _mm256_set1_epi8(lit[a] as i8);
+    let right = _mm256_set1_epi8(lit[b] as i8);
+    let lf = _mm256_set1_epi8(b'\n' as i8);
+    let mut lineno = 1u64;
+    let mut resume = 0;
+    let mut at = 0;
+    let text = p.o.text;
+    let mut candidate = |i: usize, number: u64, resume: &mut usize| {
+        if i < *resume || i < a || !data[i-a..].starts_with(lit) { return; }
+        let start = line_start(data, i);
+        let end = line_end(data, i);
+        *resume = end + 1;
+        if p.re.matches_literal_line(&data[start..end]) {
+            p.line(data, start, end, number, true);
+        }
+    };
+    while data.len() - at >= 32 + b - a {
+        let x = _mm256_loadu_si256(data[at..].as_ptr().cast());
+        let y = _mm256_loadu_si256(data[at+b-a..].as_ptr().cast());
+        let pair = _mm256_and_si256(_mm256_cmpeq_epi8(x, left), _mm256_cmpeq_epi8(y, right));
+        let mut hits = _mm256_movemask_epi8(pair) as u32;
+        let lines = _mm256_movemask_epi8(_mm256_cmpeq_epi8(x, lf)) as u32;
+        if !text && _mm256_movemask_epi8(_mm256_cmpeq_epi8(x, _mm256_setzero_si256())) != 0 {
+            return None;
+        }
+        while hits != 0 && at + 32 > resume {
+            let k = hits.trailing_zeros();
+            candidate(at + k as usize, lineno + (lines & ((1 << k) - 1)).count_ones() as u64, &mut resume);
+            hits &= hits - 1;
+        }
+        lineno += lines.count_ones() as u64;
+        at += 32;
+    }
+    for i in at..data.len() {
+        if !text && data[i] == 0 { return None; }
+        if data[i] == lit[a] { candidate(i, lineno, &mut resume); }
+        lineno += (data[i] == b'\n') as u64;
+    }
+    Some(())
+}
+
+fn print_blocks(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> Option<(Vec<u8>, bool)> {
+    let mut p = Printer { o, re, path, out: Vec::new(), header_done: false };
+    #[cfg(target_arch = "x86_64")]
+    if o.line_number && !o.invert && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("popcnt") {
+        if let Some(lit) = re.required_bytes() {
+            unsafe { numbered_literal(&mut p, data, lit)?; }
+            return Some((p.out, p.header_done));
+        }
+    }
+    let mut start = 0;
+    let mut lineno = 1;
+    while start < data.len() {
+        let mut end = (start + BLOCK).min(data.len());
+        if end < data.len() && data[end - 1] != b'\n' {
+            end = (line_end(data, end) + 1).min(data.len());
+        }
+        let block = &data[start..end];
+        if !o.text && memchr::memchr(0, block).is_some() { return None; }
+        let mut scan = if o.invert { None } else { re.line_scan(block) };
+        let first = scan.as_mut().and_then(|s| s.next_at(block, 0));
+        let mut counted = 0;
+        visit_lines(o, re, block, scan, first, |h| {
+            if o.line_number {
+                lineno += memchr::memchr_iter(b'\n', &block[counted..h.start]).count() as u64;
+                counted = h.end + 1;
+            }
+            p.line(block, h.start, h.end, lineno, true);
+            lineno += 1;
+        });
+        if o.line_number && end < data.len() {
+            lineno += memchr::memchr_iter(b'\n', &block[counted..]).count() as u64;
+        }
+        start = end;
+    }
+    Some((p.out, p.header_done))
+}
+
+fn block_range(data: &[u8], index: usize) -> Option<(usize, usize)> {
+    let mut start = index * BLOCK;
+    let mut end = (start + BLOCK).min(data.len());
+    if start != 0 && data[start - 1] != b'\n' {
+        let i = memchr::memchr(b'\n', &data[start..end])?;
+        start += i + 1;
+        if start == end { return None; }
+    }
+    if end < data.len() && data[end - 1] != b'\n' {
+        end = (line_end(data, end) + 1).min(data.len());
+    }
+    Some((start, end))
+}
+
+fn print_large(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> Option<(Vec<u8>, bool)> {
+    use rayon::prelude::*;
+
+    let blocks = data.len().div_ceil(BLOCK);
+    let workers = crate::scan::threads().max(1).min(blocks);
+    if workers <= 1 {
+        return None;
+    }
+    if !o.line_number {
+        let chunks: Option<Vec<Vec<u8>>> = (0..blocks).into_par_iter().map(|index| {
+            let Some((start, end)) = block_range(data, index) else { return Some(Vec::new()) };
+            let block = &data[start..end];
+            if !o.text && memchr::memchr(0, block).is_some() { return None; }
+            let mut scan = re.line_scan(block);
+            let first = scan.as_mut().and_then(|s| s.next_at(block, 0));
+            if !o.invert && scan.is_some() && first.is_none() {
+                return Some(Vec::new());
+            }
+            let mut p = Printer { o, re, path, out: Vec::new(), header_done: true };
+            visit_lines(o, re, block, scan, first, |h| {
+                p.line(block, h.start, h.end, 1, true);
+            });
+            Some(p.out)
+        }).collect();
+        let chunks = chunks?;
+        let total: usize = chunks.iter().map(Vec::len).sum();
+        if total == 0 {
+            return Some((Vec::new(), false));
+        }
+        let mut p = Printer { o, re, path, out: Vec::with_capacity(total + 64), header_done: false };
+        p.header();
+        for c in chunks {
+            p.out.extend_from_slice(&c);
+        }
+        return Some((p.out, true));
+    }
+
+    let scanned: Option<Vec<(usize, usize, u64, Vec<Hit>)>> = (0..blocks).into_par_iter().map(|index| {
+        let Some((start, end)) = block_range(data, index) else { return Some((0, 0, 0, Vec::new())) };
+        let block = &data[start..end];
+        if !o.text && memchr::memchr(0, block).is_some() { return None; }
+        let mut scan = re.line_scan(block);
+        let first = scan.as_mut().and_then(|s| s.next_at(block, 0));
+        let mut hits = Vec::new();
+        if o.invert || scan.is_none() || first.is_some() {
+            visit_lines(o, re, block, scan, first, |h| hits.push(h));
+        }
+        let nls = memchr::memchr_iter(b'\n', block).count() as u64;
+        Some((start, end, nls, hits))
+    }).collect();
+    let scanned = scanned?;
+    let mut bases = Vec::with_capacity(scanned.len());
+    let mut lineno = 1u64;
+    let mut any = false;
+    for (_, _, nls, hits) in &scanned {
+        bases.push(lineno);
+        lineno += *nls;
+        any |= !hits.is_empty();
+    }
+    if !any {
+        return Some((Vec::new(), false));
+    }
+    let chunks: Vec<Vec<u8>> = scanned.into_par_iter().zip(bases.into_par_iter()).map(|((start, end, _, hits), base)| {
+        if hits.is_empty() {
+            return Vec::new();
+        }
+        let block = &data[start..end];
+        let mut p = Printer { o, re, path, out: Vec::with_capacity(hits.len() * 64), header_done: true };
+        let mut cur = base;
+        let mut counted = 0usize;
+        for h in hits {
+            cur += memchr::memchr_iter(b'\n', &block[counted..h.start]).count() as u64;
+            counted = h.end + 1;
+            p.line(block, h.start, h.end, cur, true);
+            cur += 1;
+        }
+        p.out
+    }).collect();
+    let total: usize = chunks.iter().map(Vec::len).sum();
+    let mut p = Printer { o, re, path, out: Vec::with_capacity(total + 64), header_done: false };
+    p.header();
+    for c in chunks {
+        p.out.extend_from_slice(&c);
+    }
+    Some((p.out, true))
+}
+
+fn early_match(o: &Opts, re: &Regex, data: &[u8]) -> Option<bool> {
+    let mut scan = re.line_scan(data)?;
+    let mut checked = 0usize;
+    let mut candidate = scan.next_at(data, 0);
+    while let Some(i) = candidate.filter(|&i| i < data.len()) {
+        let ls = line_start(data, i);
+        let le = line_end(data, i);
+        if !o.text && checked < le {
+            if memchr::memchr(0, &data[checked..le]).is_some() {
+                return Some(false);
+            }
+            checked = le;
+        }
+        if scan.matches_candidate(&data[ls..le]) {
+            return Some(true);
+        }
+        candidate = scan.next_at(data, le + 1);
+    }
+    Some(false)
 }
 
 pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8>, bool) {
     if o.multiline && !re.multiline {
-        let mut lo = clone_opts(o);
+        let mut lo = o.clone();
         lo.multiline = false;
         return search(&lo, re, data, path);
     }
+    if !o.text && memchr::memchr(0, &data[..data.len().min(CHUNK)]).is_some() {
+        return (Vec::new(), false);
+    }
+    if (o.quiet || o.files_only) && !o.multiline && !o.invert && !o.json {
+        if let Some(hit) = early_match(o, re, data) {
+            if !hit || o.quiet {
+                return (Vec::new(), hit);
+            }
+            let mut out = Vec::new();
+            if let Some(pth) = path {
+                if o.color {
+                    out.extend_from_slice(PATH.as_bytes());
+                }
+                out.extend_from_slice(pth);
+                if o.color {
+                    out.extend_from_slice(RESET.as_bytes());
+                }
+                out.push(b'\n');
+            }
+            return (out, true);
+        }
+    }
+    let count_only = o.count && !o.multiline && !o.quiet && !o.files_only && !o.json;
+    if count_only && o.max_count.is_none() && data.len() >= 8 * 1024 * 1024 {
+        if let Some(n) = count_large(o, re, data) {
+            return count_output(o, path, n);
+        }
+    }
+    if data.len() >= 8 * 1024 * 1024 && !o.count && !o.multiline && !o.quiet && !o.files_only
+        && !o.json && o.max_count.is_none() && o.before == 0 && o.after == 0 {
+        if let Some(result) = print_large(o, re, data, path) {
+            return result;
+        }
+    }
+    if data.len() >= BLOCK && !o.count && !o.multiline && !o.quiet && !o.files_only
+        && !o.json && !o.only_matching && o.max_count.is_none() && o.before == 0 && o.after == 0
+        && !o.color && o.replace.is_none() {
+        if let Some(result) = print_blocks(o, re, data, path) {
+            return result;
+        }
+    }
+    let mut scan = if o.multiline { None } else { re.line_scan(data) };
+    let first = match &mut scan {
+        Some(s) => match s.next_at(data, 0) {
+            Some(i) => Some(i),
+            None if !o.invert => return (Vec::new(), false),
+            None => None,
+        },
+        None => None,
+    };
     let d = &data[..binary_cut(o, data)];
-    let hits = if o.quiet { matched_lines(&Opts { max_count: Some(1), ..clone_opts(o) }, re, d) } else { matched_lines(o, re, d) };
+    if count_only {
+        return count_output(o, path, visit_lines(o, re, d, scan, first, |_| {}));
+    }
+    let quiet;
+    let options = if o.quiet || o.files_only {
+        quiet = Opts { max_count: Some(1), ..o.clone() };
+        &quiet
+    } else {
+        o
+    };
+    let hits = matched_lines(options, re, d, scan, first);
     let hit = !hits.is_empty();
     if o.quiet || !hit && !o.json {
         return (Vec::new(), hit);
@@ -498,18 +1002,7 @@ pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8
         } else {
             hits.len() as u64
         };
-        if let Some(pth) = path {
-            if o.color {
-                p.out.extend_from_slice(PATH.as_bytes());
-            }
-            p.out.extend_from_slice(pth);
-            if o.color {
-                p.out.extend_from_slice(RESET.as_bytes());
-            }
-            p.out.push(b':');
-        }
-        p.out.extend_from_slice(format!("{n}\n").as_bytes());
-        return (p.out, hit);
+        return count_output(o, path, n);
     }
     if o.json {
         if !hit {
@@ -526,6 +1019,7 @@ pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8
     let mut lineno = 1u64;
     let mut counted_to = 0usize;
     let mut printed_to: Option<usize> = None;
+    let mut matched_lines = 0usize;
     let count = |upto: usize, lineno: &mut u64, counted_to: &mut usize| {
         *lineno += memchr::memchr_iter(b'\n', &d[*counted_to..upto]).count() as u64;
         *counted_to = upto;
@@ -555,7 +1049,11 @@ pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8
             at = le + 1;
         }
         let mut at = h.start;
-        if o.multiline && !o.invert && !o.json && (o.only_matching || o.color || o.replace.is_some()) {
+        if o.multiline && !o.invert && o.json {
+            count(h.start, &mut lineno, &mut counted_to);
+            matched_lines += p.json_region(d, h.start, h.end, lineno);
+            at = h.end + 1;
+        } else if o.multiline && !o.invert && (o.only_matching || o.color || o.replace.is_some()) {
             count(h.start, &mut lineno, &mut counted_to);
             p.header();
             for (k, text) in p.render_region(d, h.start, h.end) {
@@ -569,6 +1067,7 @@ pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8
                 let le = line_end(d, at);
                 count(at, &mut lineno, &mut counted_to);
                 p.line(d, at, le, lineno, true);
+                matched_lines += 1;
                 if le >= h.end || le >= d.len() {
                     at = le + 1;
                     break;
@@ -594,29 +1093,114 @@ pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8
             json_str(&mut p.out, pth);
             p.out.extend_from_slice(b"},");
         }
-        p.out.extend_from_slice(format!("\"binary_offset\":null,\"stats\":{{\"searches\":1,\"searches_with_match\":1,\"bytes_searched\":{},\"matched_lines\":{}}}}}}}\n", d.len(), hits.len()).as_bytes());
+        p.out.extend_from_slice(format!("\"binary_offset\":null,\"stats\":{{\"searches\":1,\"searches_with_match\":1,\"bytes_searched\":{},\"matched_lines\":{}}}}}}}\n", d.len(), matched_lines).as_bytes());
     }
     (p.out, hit)
 }
 
-fn clone_opts(o: &Opts) -> Opts {
-    Opts {
-        text: o.text,
-        encoding: o.encoding,
-        pre: o.pre.clone(),
-        quiet: o.quiet,
-        replace: o.replace.clone(),
-        color: o.color,
-        heading: o.heading,
-        line_number: o.line_number,
-        files_only: o.files_only,
-        count: o.count,
-        json: o.json,
-        only_matching: o.only_matching,
-        invert: o.invert,
-        multiline: o.multiline,
-        before: o.before,
-        after: o.after,
-        max_count: o.max_count,
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::Flags;
+
+    #[test]
+    fn count_complete_lines_across_blocks() {
+        let mut data = vec![b'x'; 256 * 1024 - 2];
+        data.extend_from_slice(b"needle needle\n\n");
+        data.extend(std::iter::repeat_n(b'z', 1024 * 1024));
+        data.extend_from_slice(b"\n");
+        data.extend_from_slice("ſpin\nKey\n".as_bytes());
+        data.extend(b"123\n".repeat(2 * 1024 * 1024));
+        data.extend_from_slice(b"needle");
+        for (pat, n) in [
+            ("needle", 2),
+            ("needle|123", 2 + 2 * 1024 * 1024),
+            ("(?i)spin", 1),
+            ("(?i)key", 1),
+            ("^$", 1),
+            ("[0-9]{3}", 2 * 1024 * 1024),
+            ("never", 0),
+        ] {
+            let re = Regex::new(pat, Flags::default()).unwrap();
+            let o = Opts { count: true, ..Opts::default() };
+            assert_eq!(search(&o, &re, &data, Some(b"file")), count_output(&o, Some(b"file"), n), "{pat}");
+        }
+        let re = Regex::new("needle", Flags::default()).unwrap();
+        let o = Opts { count: true, invert: true, ..Opts::default() };
+        assert_eq!(search(&o, &re, &data, None), (b"2097156\n".to_vec(), true));
+        let o = Opts { invert: false, max_count: Some(1), ..o };
+        assert_eq!(search(&o, &re, &data, None), (b"1\n".to_vec(), true));
+    }
+
+    #[test]
+    fn numbered_blocks_match_line_by_line() {
+        let mut data = b"skip\n".repeat(BLOCK / 5 - 1);
+        data.extend_from_slice("xlock\nspin_lock\nstruct T {\nÄbc é\nAé b\nABC_1\n".as_bytes());
+        data.extend(std::iter::repeat_n(b'x', BLOCK * 2));
+        data.extend_from_slice(b"\nunion z {\nspin_unlock\nmutex_lock\nfor (x;y;z)\nABC_123");
+        for pattern in [
+            "spin_lock|spin_unlock|mutex_lock", r"(struct|union)\s+\w+\s*\{",
+            r"\p{Lu}\p{Ll}+ \p{Ll}+", r"[A-Z]{3,}_[0-9]+", r"for \(.*;.*;.*\)", "^skip$",
+        ] {
+            let re = Regex::new(pattern, Flags::default()).unwrap();
+            let mut expected = Vec::new();
+            for (i, line) in data.split(|&b| b == b'\n').enumerate() {
+                if re.find_at(line, 0).is_some() {
+                    expected.extend_from_slice(format!("{}:", i + 1).as_bytes());
+                    expected.extend_from_slice(line);
+                    expected.push(b'\n');
+                }
+            }
+            let o = Opts { line_number: true, ..Opts::default() };
+            assert_eq!(search(&o, &re, &data, None), (expected, true), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn numbered_literals_in_every_lane() {
+        let mut data = vec![b'x'; BLOCK];
+        data.push(b'\n');
+        for n in 0..64 {
+            data.extend(std::iter::repeat_n(b' ', n));
+            data.extend_from_slice(b"needle needle7\n\nneedle3\nneedle\n");
+        }
+        data.extend_from_slice("éééé\nneedle8".as_bytes());
+        for pattern in ["needle", "needle[0-9]", "éé", "xxxx", "absent"] {
+            let re = Regex::new(pattern, Flags::default()).unwrap();
+            let mut o = Opts { line_number: true, ..Opts::default() };
+            let got = search(&o, &re, &data, Some(b"file"));
+            o.max_count = Some(u64::MAX);
+            let expected = search(&o, &re, &data, Some(b"file"));
+            assert!(got == expected, "{pattern}");
+        }
+        let re = Regex::new("needle", Flags::default()).unwrap();
+        let o = Opts { line_number: true, ..Opts::default() };
+        for i in [BLOCK, BLOCK + 31, data.len() - 1] {
+            let old = data[i];
+            data[i] = 0;
+            assert_eq!(search(&o, &re, &data, None), (Vec::new(), false));
+            data[i] = old;
+        }
+    }
+
+    #[test]
+    fn count_retains_zero_output_for_json_without_candidates() {
+        let re = Regex::new(r"^\d", Flags::default()).unwrap();
+        let o = Opts { count: true, json: true, ..Opts::default() };
+        assert_eq!(search(&o, &re, b"abc\n", None), (b"0\n".to_vec(), false));
+    }
+
+    #[test]
+    fn count_preserves_file_relative_binary_cut() {
+        let mut data = b"abc\n".repeat(2 * 1024 * 1024);
+        let re = Regex::new("abc", Flags::default()).unwrap();
+        let mut o = Opts { count: true, ..Opts::default() };
+        data[9 * CHUNK + 101] = 0;
+        assert_eq!(search(&o, &re, &data, None), (b"147456\n".to_vec(), true));
+        o.text = true;
+        assert_eq!(search(&o, &re, &data, None), (b"2097151\n".to_vec(), true));
+        o.text = false;
+        data[0] = 0;
+        assert_eq!(search(&o, &re, &data, None), (Vec::new(), false));
     }
 }

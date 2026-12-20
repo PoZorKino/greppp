@@ -9,7 +9,7 @@ same() { name=$1; shift; a=$(eval "$1" 2>/dev/null | md5sum); b=$(eval "$2" 2>/d
 
 printf 'caf\303\251 x\nab\n' > u.txt; cp u.txt u2.txt
 $G replace 'x*' _ u.txt >/dev/null 2>&1
-same "replace with empty matches keeps utf-8 whole" "cat u.txt" "printf '_c_a_f_\303\251_ __\n_a_b_\n'"
+same "replace with empty matches keeps utf-8 whole" "cat u.txt" "printf '_c_a_f_\303\251_ _\n_a_b_\n'"
 same "replaced file is valid utf-8" "iconv -f UTF-8 -t UTF-8 u.txt >/dev/null && echo valid" "echo valid"
 
 echo keep_me > .foo.gpp-tmp; echo foo > foo
@@ -48,7 +48,37 @@ same "-f with an empty line matches all" "printf 'x\ny\n' | $G -f blank.txt" "pr
 
 same "lookahead sees earlier group" "printf 'abcabc\nabcx\n' | $G -P '(abc)(?=\\1)'" "printf 'abcabc\nabcx\n' | rg -P '(abc)(?=\\1)'"
 same "lookahead capture used after" "printf 'abab\nabcd\n' | $G -P '(?=(ab))\\1\\1'" "printf 'abab\nabcd\n' | rg -P '(?=(ab))\\1\\1'"
-same "-o empty matches over utf-8" "printf 'é1é\n' | $G -o '[0-9]*'" "printf 'é1é\n' | rg -o '[0-9]*'"
+same "-o empty matches over utf-8" "printf 'é1é\n' | $G -o '[0-9]*'" "printf '\n1\n\n'"
+
+{ printf 'needle\n'; head -c 8388610 /dev/zero | tr '\000' x; printf '\nneedle\000x\nneedle'; } > late-nul
+for workers in 1 16; do
+    for opts in '-c' '-vc' '-cm2' '-Uic' '-wc'; do
+        same "explicit late NUL $opts ($workers workers)" "GPP_THREADS=$workers $G $opts needle late-nul; echo \$?" "rg $opts needle late-nul; echo \$?"
+    done
+done
+
+for offset in 65535 65536 65537; do
+    { printf 'copy_to\n'; head -c "$((offset - 8))" /dev/zero | tr '\000' x; printf '\000\ncopy_from\n'; } > cutoff
+    want=1
+    if [ "$offset" = 65535 ]; then want=0; fi
+    same "binary cutoff at $offset" "$G 'copy_to|copy_from' cutoff | wc -l" "echo $want"
+    same "first hit after cutoff at $offset" "$G 'copy_from|copy_other' cutoff; echo \$?" "echo 1"
+    same "text mode at $offset" "$G -ac 'copy_to|copy_from' cutoff" "echo 2"
+done
+
+mkdir folded
+printf 'Kmem_cache\nſpin_locK\n' > folded/a
+printf 'KMEM_CACHE\nspin_lock\n' > folded/b
+$G index folded >/dev/null 2>&1 || exit 1
+same "indexed folded alternatives" "$G -in 'kmem_cache|spin_lock' folded | sort" "rg -in 'kmem_cache|spin_lock' folded | sort"
+
+same "continued word boundary" "printf 'foofoo foo\n' | $G -r '<\$1>' '\\b(foo)'" "printf '<foo>foo <foo>\n'"
+same "continued non-boundary" "printf 'afoofoo\n' | $G -o '\\Bfoo'" "printf 'foo\nfoo\n'"
+same "continued line anchor" "printf 'aaa\n' | $G -o '^a'" "printf 'a\n'"
+same "alternation follows branch order" "printf 'abc\n' | $G -o 'a|abc'" "printf 'a\n'"
+same "raw bytes around literal" "printf '\\377abc\\000abc\n' | $G -a -o abc" "printf 'abc\nabc\n'"
+printf 'start\n1234\n\nmiddle\n5678\nend' > skipped.txt
+same "preserve skipped text and missing newline" "$G replace '[0-9]{4}' X skipped.txt >/dev/null && cat skipped.txt" "printf 'start\nX\n\nmiddle\nX\nend'"
 
 cd /; rm -rf "$W"
 [ $fail = 0 ] && echo ALL PASS

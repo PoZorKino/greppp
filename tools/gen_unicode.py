@@ -60,6 +60,8 @@ for c in range(MAX):
     if 0xD800 <= c <= 0xDFFF:
         continue
     ch = chr(c)
+    if c == 0x131:
+        continue
     for v in (ch.lower(), ch.upper(), ch.title()):
         if len(v) == 1 and ord(v) != c:
             union(c, ord(v))

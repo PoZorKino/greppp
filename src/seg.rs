@@ -344,6 +344,51 @@ impl Segment {
         out
     }
 
+    pub fn intersect_into(&self, tri: u32, acc: &mut Vec<u32>) {
+        if acc.is_empty() {
+            return;
+        }
+        let Some((n, off)) = self.find(tri) else {
+            acc.clear();
+            return;
+        };
+        let last = *acc.last().unwrap();
+        let data = &self.map[self.post_off + off..];
+        let mut pos = 0;
+        let mut prev = 0u32;
+        let mut i = 0;
+        let mut w = 0;
+        for _ in 0..n {
+            let mut v = 0u32;
+            let mut shift = 0;
+            loop {
+                let b = data[pos];
+                pos += 1;
+                v |= ((b & 0x7f) as u32) << shift;
+                if b < 0x80 {
+                    break;
+                }
+                shift += 7;
+            }
+            prev += v;
+            if prev > last {
+                break;
+            }
+            while i < acc.len() && acc[i] < prev {
+                i += 1;
+            }
+            if i < acc.len() && acc[i] == prev {
+                acc[w] = prev;
+                w += 1;
+                i += 1;
+                if i == acc.len() {
+                    break;
+                }
+            }
+        }
+        acc.truncate(w);
+    }
+
     fn decode(&self, n: usize, off: usize, out: &mut Vec<u32>) {
         out.reserve(n);
         let data = &self.map[self.post_off + off..];

@@ -48,7 +48,7 @@ pub struct ReplaceArgs {
 }
 
 pub fn run(a: ReplaceArgs) -> Result<i32> {
-    let ci = a.ignore_case || (a.smart_case && !has_upper(&a.pattern));
+    let ci = a.ignore_case || (a.smart_case && !has_upper(&a.pattern, a.fixed_strings));
     let pattern = if a.fixed_strings { crate::engine::escape(&a.pattern) } else { a.pattern.clone() };
     let re = Regex::new(&pattern, Flags { ci, word: a.word_regexp, pcre: a.pcre2, multiline: a.multiline })
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -67,6 +67,7 @@ fn replace_in(m: &Regex, hay: &[u8], rep: &[u8], literal: bool, dst: &mut Vec<u8
     let mut n = 0;
     let mut pos = 0;
     let mut last = 0;
+    let mut last_end: Option<usize> = None;
     while pos <= hay.len() {
         for c in caps.iter_mut() {
             *c = None;
@@ -75,6 +76,10 @@ fn replace_in(m: &Regex, hay: &[u8], rep: &[u8], literal: bool, dst: &mut Vec<u8
             break;
         }
         let (s, e) = (caps[0].unwrap(), caps[1].unwrap());
+        if s == e && last_end == Some(s) {
+            pos = next_char(hay, s);
+            continue;
+        }
         dst.extend_from_slice(&hay[last..s]);
         if literal {
             dst.extend_from_slice(rep);
@@ -83,6 +88,7 @@ fn replace_in(m: &Regex, hay: &[u8], rep: &[u8], literal: bool, dst: &mut Vec<u8
         }
         n += 1;
         last = e;
+        last_end = Some(e);
         pos = if e > s { e } else { next_char(hay, e) };
     }
     dst.extend_from_slice(&hay[last.min(hay.len())..]);
@@ -98,36 +104,52 @@ fn next_char(h: &[u8], i: usize) -> usize {
 }
 
 fn rewrite(m: &Regex, data: &[u8], rep: &[u8], literal: bool, multiline: bool) -> Option<(Vec<u8>, Change)> {
-    if data[..data.len().min(BINARY_PROBE)].contains(&0) || !m.is_match(data) {
+    if data[..data.len().min(BINARY_PROBE)].contains(&0) || (multiline && !m.is_match(data)) {
         return None;
     }
-    let mut out = Vec::with_capacity(data.len() + data.len() / 8);
-    let mut change = Change { path: PathBuf::new(), count: 0, lines: Vec::new() };
     if multiline {
+        let mut out = Vec::with_capacity(data.len() + data.len() / 8);
+        let mut change = Change { path: PathBuf::new(), count: 0, lines: Vec::new() };
         change.count = replace_in(m, data, rep, literal, &mut out);
-    } else {
-        let mut line_buf = Vec::new();
-        for (i, line) in data.split_inclusive(|&b| b == b'\n').enumerate() {
-            let (body, nl) = match line.last() {
-                Some(b'\n') => (&line[..line.len() - 1], &b"\n"[..]),
-                _ => (line, &b""[..]),
-            };
-            line_buf.clear();
-            let n = replace_in(m, body, rep, literal, &mut line_buf);
-            if n > 0 && line_buf != body {
-                change.count += n;
-                change.lines.push((i + 1, body.to_vec(), line_buf.clone()));
-                out.extend_from_slice(&line_buf);
-            } else {
-                out.extend_from_slice(body);
-            }
-            out.extend_from_slice(nl);
+        if out == data {
+            return None;
         }
+        return Some((out, change));
     }
-    if out == data {
-        return None;
+    let mut out: Option<Vec<u8>> = None;
+    let mut change = Change { path: PathBuf::new(), count: 0, lines: Vec::new() };
+    let mut line_buf = Vec::new();
+    let mut off = 0usize;
+    for (i, line) in data.split_inclusive(|&b| b == b'\n').enumerate() {
+        let (body, nl) = match line.last() {
+            Some(b'\n') => (&line[..line.len() - 1], &b"\n"[..]),
+            _ => (line, &b""[..]),
+        };
+        if !m.is_match(body) {
+            if let Some(buf) = out.as_mut() {
+                buf.extend_from_slice(line);
+            }
+            off += line.len();
+            continue;
+        }
+        line_buf.clear();
+        let n = replace_in(m, body, rep, literal, &mut line_buf);
+        if n > 0 && line_buf != body {
+            let buf = out.get_or_insert_with(|| {
+                let mut v = Vec::with_capacity(data.len() + data.len() / 8);
+                v.extend_from_slice(&data[..off]);
+                v
+            });
+            change.count += n;
+            change.lines.push((i + 1, body.to_vec(), line_buf.clone()));
+            buf.extend_from_slice(&line_buf);
+            buf.extend_from_slice(nl);
+        } else if let Some(buf) = out.as_mut() {
+            buf.extend_from_slice(line);
+        }
+        off += line.len();
     }
-    Some((out, change))
+    out.map(|o| (o, change))
 }
 
 fn unescape(s: &str) -> Vec<u8> {
@@ -167,14 +189,16 @@ fn write_in_place(path: &Path, data: &[u8]) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
     };
-    {
-        let r = f.write_all(data).and_then(|_| f.sync_all());
-        if let Err(e) = r {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e.into());
-        }
+    let r = f.write_all(data).and_then(|_| f.sync_all());
+    drop(f);
+    if let Err(e) = r {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
     }
-    std::fs::set_permissions(&tmp, perms)?;
+    if let Err(e) = std::fs::set_permissions(&tmp, perms) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })?;
@@ -183,11 +207,12 @@ fn write_in_place(path: &Path, data: &[u8]) -> Result<()> {
 
 fn go(a: &ReplaceArgs, query: &Query, m: Regex) -> Result<i32> {
     let t0 = Instant::now();
-    let filter = Filter::new(&a.glob, &a.types, &a.types_not)?;
     let paths = if a.paths.is_empty() { vec![PathBuf::from(".")] } else { a.paths.clone() };
     let mut files = Vec::new();
     for p in &paths {
         let target = crate::store::canon(&p).with_context(|| format!("can't open {}", p.display()))?;
+        let base = if target.is_dir() { target.as_path() } else { target.parent().unwrap_or(target.as_path()) };
+        let filter = Filter::new(base, &a.glob, &a.types, &a.types_not)?;
         if target.is_file() {
             files.push(target);
             continue;
@@ -195,7 +220,7 @@ fn go(a: &ReplaceArgs, query: &Query, m: Regex) -> Result<i32> {
         match store::find(&target) {
             Some(root) => {
                 let st = Store::open_root(&root)?;
-                files.extend(indexed_candidates(&st, query, &target, true).into_iter().filter(|p| filter.allows(p)));
+                files.extend(indexed_candidates(&st, query, &target, false).into_iter().filter(|p| filter.allows(p)));
             }
             None => {
                 eprintln!("gpp: {}", background_index(&target));

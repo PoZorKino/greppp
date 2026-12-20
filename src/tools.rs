@@ -476,7 +476,11 @@ pub fn fsmonitor(a: FsmArgs) -> Result<i32> {
             eprintln!("indexed {} names under {} in {:.2}s", r.entries, top.display(), r.secs);
         }
         let exe = std::env::current_exe()?.to_string_lossy().into_owned();
-        let cmd = if exe.contains(' ') { format!("'{exe}' fsmonitor") } else { format!("{exe} fsmonitor") };
+        let cmd = if exe.contains(' ') || exe.contains('\\') || exe.contains('\'') {
+            format!("'{}' fsmonitor", exe.replace('\'', "'\\''"))
+        } else {
+            format!("{exe} fsmonitor")
+        };
         git(&top, &["config", "core.fsmonitor", &cmd])?;
         git(&top, &["config", "core.untrackedCache", "true"])?;
         let root = names::find_root(&top).unwrap_or(top.clone());
@@ -506,29 +510,42 @@ pub fn fsmonitor(a: FsmArgs) -> Result<i32> {
         return full(&mut out, &fresh_token);
     }
 
-    let git_dir = cwd.join(".git");
-    let cookie = git_dir.join(format!("{COOKIE}-{}", std::process::id()));
-    if git_dir.is_dir() && std::fs::write(&cookie, b"").is_ok() {
-        let cookie_rel = prefix_of(&root, &cookie);
-        let t = Instant::now();
-        let mut seen = false;
-        while t.elapsed() < Duration::from_millis(1500) {
-            if let Some((g, _)) = names::current(&root) {
-                if g != gen_now {
-                    break;
+    let git_entry = cwd.join(".git");
+    let git_dir = if git_entry.is_dir() {
+        Some(git_entry)
+    } else if git_entry.is_file() {
+        std::fs::read_to_string(&git_entry).ok().and_then(|s| {
+            let p = s.trim().strip_prefix("gitdir:")?.trim();
+            let path = PathBuf::from(p);
+            Some(if path.is_absolute() { path } else { cwd.join(path) })
+        })
+    } else {
+        None
+    };
+    if let Some(git_dir) = git_dir {
+        let cookie = git_dir.join(format!("{COOKIE}-{}", std::process::id()));
+        if git_dir.is_dir() && std::fs::write(&cookie, b"").is_ok() {
+            let cookie_rel = prefix_of(&root, &cookie);
+            let t = Instant::now();
+            let mut seen = false;
+            while t.elapsed() < Duration::from_millis(1500) {
+                if let Some((g, _)) = names::current(&root) {
+                    if g != gen_now {
+                        break;
+                    }
                 }
-            }
-            if let Some((_, _, paths)) = names::changes_since(&root, gen_now, len_now) {
-                if paths.iter().any(|p| *p == cookie_rel) {
-                    seen = true;
-                    break;
+                if let Some((_, _, paths)) = names::changes_since(&root, gen_now, len_now) {
+                    if paths.iter().any(|p| *p == cookie_rel) {
+                        seen = true;
+                        break;
+                    }
                 }
+                std::thread::sleep(Duration::from_millis(2));
             }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        let _ = std::fs::remove_file(&cookie);
-        if !seen {
-            return full(&mut out, &fresh_token);
+            let _ = std::fs::remove_file(&cookie);
+            if !seen {
+                return full(&mut out, &fresh_token);
+            }
         }
     }
 
