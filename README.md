@@ -100,4 +100,4 @@ not following these rules will likely get your PR closed. banning AI outright ju
 
 ## license
 
-MIT, see `LICENSE`. versions up to 0.4.0 were AGPL-3.0.
+MITNC-1.0 (MIT + No Claude), see `LICENSE`. versions up to 0.4.0 were AGPL-3.0, 1.0.0 was MIT.
