@@ -11,64 +11,59 @@ permissions:
   contents: write
 
 jobs:
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --release --locked
-      - run: cargo build --release --locked
-      - if: runner.os == 'Linux'
-        run: sh tests/e2e.sh </dev/null
-      - if: runner.os == 'Linux'
-        run: |
-          sudo apt-get install -y ripgrep
-          sh tests/regress.sh </dev/null
-          python3 tests/fuzz.py
-      - if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./tests/usn-smoke.ps1
-
   build:
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    needs: test
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { os: ubuntu-latest, target: x86_64-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-linux-gnu }
           - { os: macos-latest, target: aarch64-apple-darwin }
-          - { os: macos-latest, target: x86_64-apple-darwin }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: macos-15-intel, target: x86_64-apple-darwin }
+          - { os: windows-latest, target: x86_64-cygwin }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libglib2.0-dev libpcre2-dev libsqlite3-dev ripgrep
+      - if: runner.os == 'macOS'
+        run: brew install pkg-config glib pcre2 sqlite ripgrep
+      - if: runner.os != 'Windows'
+        run: make -j4 all target/release/matcher-bench
+      - if: runner.os == 'Linux'
+        run: make check
+      - if: runner.os == 'macOS'
+        run: sh tests/e2e.sh </dev/null
+      - if: runner.os == 'Windows'
+        uses: cygwin/cygwin-install-action@master
         with:
-          targets: ${{ matrix.target }}
-      - if: contains(matrix.target, 'musl')
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - run: cargo build --release --locked --target ${{ matrix.target }}
+          packages: gcc-core make pkg-config libglib2.0-devel libpcre2-devel libsqlite3-devel
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\cygwin\bin;$env:PATH"
+          C:\cygwin\bin\bash.exe -c 'make -j4'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./tests/usn-smoke.ps1
       - name: package
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
           name=gpp-${GITHUB_REF_NAME}-${{ matrix.target }}
           mkdir -p dist/$name
           cp README.md LICENSE dist/$name/
           if [ "${{ runner.os }}" = "Windows" ]; then
-            cp target/${{ matrix.target }}/release/gpp.exe dist/$name/
+            cp target/release/gpp.exe dist/$name/
             (cd dist && 7z a $name.zip $name >/dev/null)
           else
-            cp target/${{ matrix.target }}/release/gpp dist/$name/
+            cp target/release/gpp dist/$name/
             (cd dist && tar czf $name.tar.gz $name)
           fi
           rm -rf dist/$name
       - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         with:
           name: ${{ matrix.target }}
           path: dist/*

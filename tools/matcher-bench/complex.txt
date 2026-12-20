@@ -1,0 +1,16 @@
+\b(?:static\s+)?(?:inline\s+)?\w+\s+\w+\([^)]*\)\s*\{
+^\s*#\s*include\s*[<"][^>"]+[>"]
+\b(?:TODO|FIXME|XXX|HACK)\b
+av_(?:malloc|free|log)\w*\(
+\b(?:std|base|absl)::(?:vector|optional|string|span)\b
+0x[0-9a-fA-F]{8,}
+\d+\.\d+\.\d+
+[A-Z][a-z]+[A-Z]\w*
+\p{L}{4,}
+(\w+)::(\w+)
+\b(?:if|while)\s*\([^)]*(?:==|!=|<=|>=)[^)]*\)
+(?i)(?:error|warning|failed|invalid)[^;]{0,48}(?:code|data|format)
+^\s*(?:const\s+)?(?:unsigned\s+)?(?:int|char|float|double)\s+\*?\w+\s*=
+\b[A-Z_]{3,}\s*\([^)]*,[^)]*\)
+(?i)//.*\b(?:bug|issue|fix|workaround)\b
+\b(?:return|throw)\s+[^;]{1,80};

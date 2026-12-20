@@ -7,6 +7,16 @@ patterns = ["foo", "o", "x*", "^", "$", "^$", "o\\nb", "foo\\n", "\\nbar", "[a-z
 flags = [[], ["-n"], ["-o"], ["-c"], ["-v"], ["-i"], ["-w"], ["-m1"], ["-C1"], ["-r", "<$0>"], ["-o", "-r", "$1"], ["-U"], ["-U", "-o"], ["-U", "-n"], ["-U", "-v"], ["-U", "-C1"], ["-U", "-r", "Z"], ["-U", "-c"], ["-l"], ["-n", "-A1"], ["-n", "-B1"], ["-U", "-o", "-n"], ["-U", "-m1"], ["-v", "-c"], ["-F"]]
 known = {("-U", "-o"), ("-U", "-o", "-n"), ("-U", "-C1"), ("-o",), ("-o", "-r", "$1"), ("-U", "-c")}
 empty_only = {"^", "$", "^$"}
+# rg advances by byte after an empty match, which can split a UTF-8 character.
+# Check the character-based behavior required by regress.sh independently.
+unicode_empty = {
+    ("-o",): b"\n" * 9 + b"x\n",
+    ("-o", "-r", "$1"): b"\n" * 10,
+    ("-r", "<$0>"): "<>c<>a<>f<>é<> <>f<>o<>o<>\n<x>\n".encode(),
+    ("-U", "-o"): b"\n" * 9 + b"x\n",
+    ("-U", "-o", "-n"): b"1:\n" * 9 + b"2:x\n",
+    ("-U", "-r", "Z"): "ZcZaZfZéZ ZfZoZoZ\nZ\n".encode(),
+}
 bad = 0
 n = 0
 scan_cases = [
@@ -74,11 +84,15 @@ for inp, pat, fl in itertools.chain(itertools.product(inputs, patterns, flags), 
         bad += 1
         print("PANIC", fl, repr(pat), repr(inp), g.stderr.decode(errors="replace").splitlines()[0])
         continue
-    if r.returncode == 2 and g.returncode != 0:
+    if pat == "x*" and inp == "café foo\nx\n".encode() and tuple(fl) in unicode_empty:
+        expected = unicode_empty[tuple(fl)], 0
+    elif r.returncode == 2 and g.returncode in (1, 2):
         continue
-    if (r.stdout, r.returncode) != (g.stdout, g.returncode):
+    else:
+        expected = r.stdout, r.returncode
+    if expected != (g.stdout, g.returncode):
         bad += 1
         if bad <= 40:
-            print("DIFF", fl, repr(pat), repr(inp), "rg", repr(r.stdout[:80]), r.returncode, "gpp", repr(g.stdout[:80]), g.returncode)
+            print("DIFF", fl, repr(pat), repr(inp), "expected", repr(expected[0][:80]), expected[1], "gpp", repr(g.stdout[:80]), g.returncode)
 print(f"{n} cases, {bad} differences")
 sys.exit(1 if bad else 0)

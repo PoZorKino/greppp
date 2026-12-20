@@ -1,0 +1,16 @@
+kmem_cache_alloc_node
+copy_from_user|copy_to_user
+copy_from_user|copy_to_user|copy_from_iter|copy_to_iter
+(?i)kmem_cache
+(?i)struct
+[0-9]{10}
+spin_lock_irqsave\(&.*->lock
+struct [a-z_]+
+[a-zA-Z_][a-zA-Z_0-9]*
+\bstruct\b
+^\s*#\s*include
+[0-9]+
+\w+\(
+(?:int|long|void)\s+\w+
+^\s*$
+[A-Z]{2,}_[A-Z]+

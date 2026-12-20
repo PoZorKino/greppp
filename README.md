@@ -2,7 +2,7 @@
 
 # greppp
 
-indexed grep, file finder, and replace. `gpp` builds a trigram index under the hood so searches only read files that can match. output matches `rg -n` (checked by `tests/parity.sh`).
+indexed grep, file finder, and replace. `gpp` builds a trigram index under the hood so searches can skip files that cannot match. Output follows `rg` (checked by `tests/parity.sh`).
 
 first search in a folder runs a normal scan and indexes in the background. after that a watcher daemon keeps it up to date (`GPP_NO_DAEMON=1` disables it). `~` and `/` are never auto-indexed.
 
@@ -17,24 +17,33 @@ gpp fsmonitor --install
 
 ## install
 
+Build with a C11 compiler, Make, pkg-config, GLib 2.68+, SQLite 3.24+ and PCRE2 10.34+ (8-bit library). On Debian or Ubuntu, install the dependencies and build from the repository root.
+
 ```sh
-cargo install greppp
+sudo apt install build-essential pkg-config libglib2.0-dev libsqlite3-dev libpcre2-dev
+make -j
+make install PREFIX="$HOME/.local"
 ```
 
-arch linux:
-```sh
-git clone https://github.com/PoZorKino/greppp && cd greppp/contrib/aur && makepkg -si
-systemctl --user enable --now gpp-daemon
-```
+The executable is `target/release/gpp`. Run `make check` with Python 3 and ripgrep installed. On macOS, install `glib pcre2 sqlite pkg-config` with Homebrew. On Windows, build under Cygwin with GCC, Make, pkg-config, libglib2.0-devel, libsqlite3-devel and libpcre2-devel. NTFS refreshes can use an existing USN journal when accessible.
 
-systemd user service (for `cargo install`):
+On Linux, `make` defaults to `FAST_LINK=1` for lower startup overhead. This builds a static position-independent executable and requires a compiler supporting `-static-pie`, static libc and the archives listed by `pkg-config --static`. Rebuild after updating libraries. Use `make FAST_LINK=0` for shared libraries, the default on other platforms.
+
+**Linux linker warnings.** If the build succeeds and you're running `gpp` on the machine where you built it, you can safely ignore the glibc warnings about static linking for these functions during normal use.
+
+- `dlopen` comes from SQLite's extension loader. `gpp` doesn't load SQLite extensions.
+- `getpwnam_r`, `getpwuid` and `getpwuid_r` come from GLib's user account lookups. Depending on the system's Name Service Switch (NSS) configuration, these lookups can load modules that require shared libraries matching the glibc version used at build time.
+
+If you copy the binary to another distribution or a minimal container, missing or incompatible modules can cause account lookups to fail. In that case, rebuild on the target system with `make FAST_LINK=0`.
+
+Arch Linux users can run `makepkg -si` in `contrib/aur`. To run the daemon as a systemd user service after installing to `~/.local`, use
+
 ```sh
 mkdir -p ~/.config/systemd/user
-curl -sL https://raw.githubusercontent.com/PoZorKino/greppp/main/contrib/gpp-daemon.service | sed "s|/usr/bin/gpp|$HOME/.cargo/bin/gpp|" > ~/.config/systemd/user/gpp-daemon.service
+sed "s|/usr/bin/gpp|$HOME/.local/bin/gpp|" contrib/gpp-daemon.service > ~/.config/systemd/user/gpp-daemon.service
+systemctl --user daemon-reload
 systemctl --user enable --now gpp-daemon
 ```
-
-windows builds with plain `cargo install` and uses the NTFS USN journal when available (needs admin to enable a journal if the drive doesn't have one).
 
 ## commands
 
@@ -49,42 +58,26 @@ windows builds with plain `cargo install` and uses the NTFS USN journal when ava
 | `gpp daemon [dir...]` | run watcher in foreground |
 | `gpp list` / `gpp forget [dir]` | show or delete indexes (`--all`) |
 
-run `gpp --help` for the full flag list. config: `~/.config/gpp/config` (`$GPP_CONFIG_PATH`). indexes: `~/.cache/gpp` (`%LOCALAPPDATA%\gpp` on windows, `$GPP_INDEX_DIR`).
+run `gpp --help` for the full flag list. config: `~/.config/gpp/config` (`$GPP_CONFIG_PATH`). indexes: `~/.cache/gpp` (override with `$GPP_INDEX_DIR`).
 
-## benchmarks
+## Storage and matching
 
-16-core ryzen 7 4750G, nvme, linux.
+The C implementation stores roots and segment IDs in `index-v3.sqlite3`. Memory-mapped `v3-seg-*.gpi` files hold sorted paths, metadata and trigram postings. Sparse postings store gaps between document IDs in one or two bytes. Dense postings use bitmaps. A refresh writes changed entries and deletions into a new segment. Periodic merges combine those edits while keeping the original base segment.
 
-linux kernel (97k files, 1.6 GB text; index 1.31 s warm, 151 MB):
+Stop the previous daemon before switching versions. The new cache builds alongside earlier Rust and C indexes. Run `gpp index DIR` again with any custom settings. `gpp forget --all` removes the current version's indexes. To reclaim space from earlier versions, use the corresponding older binary to forget its indexes.
 
-| query | grep | rg | gpp |
-|---|---:|---:|---:|
-| `kmem_cache_alloc_node` (cold) | 17464 ms | 2010 ms | 147 ms |
-| `kmem_cache_alloc_node` (warm) | 1144 ms | 91 ms | 6 ms |
-| `-w EXPORT_SYMBOL_GPL` | 1094 ms | 92 ms | 11 ms |
-| `spin_lock_irqsave\(&.*->lock` | 999 ms | 94 ms | 9 ms |
-| `-i drm_atomic_helper_commit` | 2693 ms | 99 ms | 5 ms |
-| `copy_from_user\|copy_to_user` | 1663 ms | 93 ms | 21 ms |
+For supported patterns, gpp intersects file lists for required trigrams and combines candidates from literal alternatives. It scans candidate lines with AVX2 on supported x86-64 CPUs and portable C elsewhere. The parallel single-file scanner can confirm exact literal hits and some ASCII property matches directly. PCRE2 verifies other candidates and handles captures, Unicode, lookarounds and backreferences. Invalid search patterns fall back to literal text unless `-P` is given. Invalid replacement patterns fail before any writes. Empty matches advance by Unicode character to keep UTF-8 intact.
 
-other workloads:
+Linux uses inotify and periodically reconciles directory contents. Other systems poll for updates. The names index includes hidden and ignored entries. Content indexing reads local `.gitignore`, `.ignore` and root `.git/info/exclude` rules. The glob implementation covers common cases and has differences from Git for nested wildcards and escaped patterns.
 
-| task | baseline | gpp |
-|---|---|---|
-| chromium search (523k files, warm) | `rg` 437 ms | 13 ms |
-| kernel replace (28 files, 49 hits) | `rg -l \| xargs sed -i` 121 ms | 54 ms |
-| home `find config` (1.84M entries) | `find` 2377 ms, `fd` 207 ms | 19 ms |
-| home `du` (1.84M entries) | `du` 3018 ms | 109 ms |
-| `git status` in chromium (525k files) | 392 ms (untracked cache) | 278 ms |
+## Limitations
 
-greppp uses its own regex engine (lazy DFA, pike VM, bitset backtracker, AVX2/SSE2 prefilters, Unicode 16). raw unindexed single-file benchmarks are in [tools/matcher-bench/large-results.md](tools/matcher-bench/large-results.md).
+- Inverted searches, alternatives without a required prefix, binary files and non-ASCII files may need a full scan. Large files above `--max-filesize-mb` are searched without a trigram filter.
+- `--mem-mb` controls the SQLite page cache and indexing batch size. It is not a hard process memory limit. Search and replacement can hold a whole file and its matches in memory. Set `GPP_THREADS` to override the default worker count (1–32).
+- Replacement writes a new file in the same directory and renames it over the original. It preserves ordinary permission bits. Hard links, ownership, ACLs and extended attributes may change.
+- The binary name `gpp` clashes with the gpp preprocessor package on some distros.
 
-## limitations
-
-- patterns with no 3-char literal (`a.*b`, `\w+`, `-v`) can't use the trigram index and scan every file
-- huge generated files (5-16 MB register headers) contain most trigrams and match most index lookups
-- if subfolders exceed `fs.inotify.max_user_watches`, the daemon rescans every 30 s
-- binary name `gpp` clashes with the `gpp` preprocessor package on some distros
-- `-P` supports lookarounds and backrefs only; Unicode script classes like `\p{Greek}` aren't supported
+See the [C and Rust comparison](tools/matcher-bench/parity.md) and [matcher benchmarks](tools/matcher-bench/README.md) for reproducible checks.
 
 ## ai usage policy
 

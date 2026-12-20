@@ -1,91 +1,18 @@
-# Raw matcher comparison
+# Matcher benchmarks
 
-See [the combined 228-case run](race-results.md) for the latest full, VM and mixed measurements and [per-pattern timings](race-results.tsv).
+See the [C and Rust comparison](parity.md) for paired CLI timings, index size, and reproduction steps.
 
-For single-worker and multithreaded counts (`-c`) and single-worker numbered output (`-n`) on a 774 MiB Linux source file, see [large-file results and reproduction](large-results.md). The [follow-up on Chromium and Linux](large-results.md#follow-up-on-chromium-and-linux) compares single-worker performance before and after the numbered output and anchored matching changes.
+Build the C harness and generate a UTF-8 corpus from the repository root.
 
-Run this from the repository root with a path to a text file.
-
-~~~sh
-cargo run --release --locked --manifest-path tools/matcher-bench/Cargo.toml -- /path/to/corpus
-~~~
-
-The benchmark builds both matchers once per pattern, loads the file into memory and calls each matcher’s `is_match` on every line. The timer includes collecting matching line numbers. Each pass verifies the same lines matched. The two engines alternate order, with one warm-up and seven timed passes. Speedup is the median time for grep-regex divided by the median time for gpp. Values above 1 favor gpp.
-
-To generate a second corpus from a Linux kernel checkout on Linux, use the following commands.
-
-~~~sh
-corpus=$(mktemp)
-find "$HOME/bench/linux/mm" "$HOME/bench/linux/kernel" -type f -name '*.c' -print0 |
-  LC_ALL=C sort -z | xargs -0 cat > "$corpus"
-cargo run --release --locked --manifest-path tools/matcher-bench/Cargo.toml -- "$corpus"
-~~~
-
-This crate has its own dependencies and lockfile so the gpp binary stays independent of grep-regex.
-
-Run the generated correctness checks with `cargo test --locked --manifest-path tools/matcher-bench/Cargo.toml`. They compare both gpp's boolean and span searches against grep-regex on 660 pattern and flag combinations.
-
-## Complex patterns on Chromium and FFmpeg
-
-The complex suite runs 16 expressions with word boundaries, grouped alternatives, bounded gaps, Unicode classes, anchors and repetitions. Use the optional `complex` argument after the corpus path.
-
-~~~sh
-for repo in chromium FFmpeg; do
-    corpus=$(mktemp)
-    python3 tools/matcher-bench/corpus.py "$HOME/bench/$repo" > "$corpus"
-    cargo run --release --locked --manifest-path tools/matcher-bench/Cargo.toml -- "$corpus" complex
-done
-~~~
-
-The sampler sorts tracked C and C++ source and header paths by SHA-256 of the relative path. It reads whole files in that order until reaching 32 MiB, skipping symlinks, empty files and files containing NUL. It adds a final newline where needed. Set `--mib 0` to include all eligible files, or specify a different target size. The benchmark loads the complete sample into memory.
-
-See [the recorded results](results.md) for timings, hit counts and sample hashes.
-
-## Full repositories
-
-Use `--all-text` to include tracked files of all extensions in Git index order with no byte or line limit. This reads the working tree and skips symlinks, submodules, empty files and files with a NUL anywhere. The only byte change is an LF added where a file lacks a final LF. Lines retain any CR or invalid UTF-8. Submodule contents and untracked files are outside the corpus.
-
-~~~sh
-set -e
-cargo build --release --locked --manifest-path tools/matcher-bench/Cargo.toml
-bench=tools/matcher-bench/target/release/matcher-bench
-corpus=$(mktemp)
-trap 'rm -f "$corpus"' EXIT
-for repo in FFmpeg linux chromium; do
-    git -C "$HOME/bench/$repo" rev-parse HEAD
-    python3 tools/matcher-bench/corpus.py --all-text "$HOME/bench/$repo" > "$corpus"
-    sha256sum "$corpus"
-    "$bench" "$corpus" full 3 6
-done
-~~~
-
-The arguments after `full` are an odd number of timed passes (default 3), the number of concurrent patterns (default 1), then optional pattern IDs. IDs 1–16 are the complex suite and 17–32 are the original suite. For example, `full 5 1 21` isolates case-insensitive `struct` on one worker. The full mode keeps the corpus and a slice per line in RAM. Allow roughly 5 GiB for Chromium plus space for the corpus file.
-
-Each worker compiles both matchers once per pattern and warms them on the first 4,096 lines. For each block of 262,144 lines it runs both matchers on a single thread, alternating which goes first by block and pass. The timer covers boolean matching and collecting matching line indices. Every pair must return identical indices. The reported median for each engine uses the sum of its block times for each pass. Running multiple patterns concurrently can affect wall times through scheduling and memory bandwidth.
-
-See [the full results](full-results.md) for timings, hit counts, revisions and corpus hashes.
-
-## VM fallback suite
-
-Use the [full repository procedure](#full-repositories) with `"$bench" "$corpus" vm 3 6` in the loop. IDs 1–8 select the [VM patterns](vm-results.md). The same optional pass count, worker count and list of IDs apply.
-
-The benchmark asserts that these patterns compile without a DFA, exact or folded literal, ASCII range shortcut, prefix finder or required-literal filter. It uses normal `Regex::is_match` dispatch and checks that the compact boolean VM program is present. The VM call counts on stderr are calculated outside the timer by counting lines that pass the only remaining gate, the minimum byte length. The counts include any rejections inside the VM. Only the boolean search is timed, including collecting matching line numbers. The tests also compare span existence against grep-regex.
-
-## Mixed workloads and stress checks
-
-Run from the repository root on Linux. The 108 expressions in [wide.txt](wide.txt) were frozen before tuning on this suite. The corpus is generated locally from synthetic JSON, HTTP logs and multilingual sentences. Use Python 3 with UTF-8 output. The CLI comparison requires ripgrep and GNU grep.
-
-~~~sh
-set -e
-cargo build --locked --release
-cargo build --locked --release --manifest-path tools/matcher-bench/Cargo.toml
+```sh
+make all target/release/matcher-bench
 suite=tools/matcher-bench
 python3 "$suite/mixed.py" > target/mixed.txt
-"$suite/target/release/matcher-bench" target/mixed.txt wide 5 1 > target/wide.tsv 2> target/compile.tsv
+target/release/matcher-bench target/mixed.txt "$suite/wide.txt" 5
 python3 "$suite/cli.py" target/mixed.txt
 python3 "$suite/stress.py"
-~~~
+```
 
-The wide mode uses the full mode's line comparison and optional IDs. Standard error contains each pattern ID and the median of nine warm gpp compilation times in nanoseconds. This excludes destruction and deferred DFA state construction. Matching includes deferred work after the 4,096-line warm-up. The CLI script checks byte-for-byte output first, then rotates tool order and reports median milliseconds across nine processes per tool in gpp, rg, grep order. The timed commands write to a real temporary file because a null device may allow early exit. The stress script enforces a ten-second per-case timeout and checks exact stdout and exit status.
+The harness takes a text file, an optional pattern file and an odd number of timed passes (default 7). It compiles each pattern once, checks matching line numbers against ripgrep on a warm-up pass, then reports the median time to collect matching line numbers in memory. Run the other suites with `cases.txt` (default), `complex.txt` and `vm.txt`. Use `corpus.py` to sample source files from a local Git checkout.
 
-See [mixed benchmark results](wide-results.md) for remaining losses, compile times and memory measurements.
+The CLI comparison checks output against GNU grep and ripgrep, then measures process time. The stress checks cover backtracking, captures and branch priority. The published results in this directory describe the previous Rust engine. They predate the C implementation and its PCRE2 backend.
