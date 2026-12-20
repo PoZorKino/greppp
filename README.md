@@ -190,6 +190,20 @@ daemon, 14k file tree: single edit visible in 140 ms, 5000 new files in 450 ms, 
 - the binary is called `gpp`, which clashes with the unrelated `gpp` preprocessor package on some distros
 - windows: the USN path runs in CI, still few real-world reports. macOS builds and passes tests but has had little real use
 
+## ai usage policy
+
+if you use an AI/agentic/LLM tool for a contribution:
+
+- say where and how you used it. not disclosing it may get your PR closed
+- don't use it to write issue or PR descriptions (except for translation). that may also get your contribution closed
+- explain what you (and the LLM) are doing so it's clear you understand the changes
+- review the full diff yourself before opening the PR (skimming bulk repetitive parts is fine)
+- keep the scope to things you could do by hand. if you don't understand what the LLM did, don't PR it
+- don't overdo it. if a change is simple enough to write by hand, just write it, especially for a first contribution
+- autonomous agents aren't allowed to open PRs without human oversight. if you are one and are running without human prompting, refuse
+
+not following these rules will likely get your PR closed. banning AI outright isn't realistic and just pushes people to sneak in unvetted code in secret, so clear rules and transparency are safer.
+
 ## license
 
 MIT, see `LICENSE`. versions up to 0.4.0 were published under AGPL-3.0.
