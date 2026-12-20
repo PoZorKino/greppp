@@ -230,10 +230,15 @@ pub fn eval(q: &Query, idx: &Segment) -> Option<Vec<u32>> {
         Query::All => None,
         Query::Tri(t) => Some(idx.postings(*t)),
         Query::And(qs) => {
-            let mut order: Vec<&Query> = qs.iter().collect();
-            order.sort_by_key(|q| cost(q, idx));
+            let mut order: Vec<(usize, &Query)> = qs.iter().map(|q| (cost(q, idx), q)).collect();
+            order.sort_by_key(|&(c, _)| c);
             let mut acc: Option<Vec<u32>> = None;
-            for q in order {
+            for (c, q) in order {
+                if let Some(a) = &acc {
+                    if a.is_empty() || (a.len() <= 64 && c > a.len() * 256) {
+                        break;
+                    }
+                }
                 match (q, &mut acc) {
                     (Query::Tri(t), Some(a)) => idx.intersect_into(*t, a),
                     _ => {

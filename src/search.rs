@@ -392,7 +392,9 @@ fn search_target(
         eprintln!("gpp: no daemon running, index is {} old. run `gpp daemon` or pass --fresh", ago(st.age()));
     }
 
-    let mut full: Vec<PathBuf> = indexed_candidates(&st, query, target, true).into_iter().filter(|p| filter.allows(p)).collect();
+    let odd_encoding = args.encoding.as_deref().map(|e| !matches!(e.to_ascii_lowercase().as_str(), "auto" | "utf-8" | "utf8")).unwrap_or(false);
+    let include_binary = args.text || args.pre.is_some() || odd_encoding;
+    let mut full: Vec<PathBuf> = indexed_candidates(&st, query, target, include_binary).into_iter().filter(|p| filter.allows(p)).collect();
     let t_plan = t0.elapsed();
 
     if out.sort.is_some() {
@@ -435,7 +437,7 @@ fn sort_paths(v: &mut [PathBuf], how: Option<&str>) {
     }
 }
 
-pub(crate) fn indexed_candidates(st: &Store, query: &Query, target: &Path, with_skipped: bool) -> Vec<PathBuf> {
+pub(crate) fn indexed_candidates(st: &Store, query: &Query, target: &Path, include_binary: bool) -> Vec<PathBuf> {
     let sub = target.strip_prefix(&st.cfg.root).unwrap_or(Path::new("")).to_string_lossy().replace('\\', "/");
     let in_sub = |p: &str| sub.is_empty() || p == sub || (p.starts_with(&sub) && p.as_bytes().get(sub.len()) == Some(&b'/'));
     let mut cands: Vec<PathBuf> = Vec::new();
@@ -452,15 +454,17 @@ pub(crate) fn indexed_candidates(st: &Store, query: &Query, target: &Path, with_
                 cands.push(st.cfg.root.join(d.path));
             }
         }
-        if with_skipped {
-            let listed = seg.postings(crate::seg::SKIP_KEY);
-            let ids: Box<dyn Iterator<Item = u32>> =
-                if listed.is_empty() { Box::new(0..seg.ndocs as u32) } else { Box::new(listed.into_iter()) };
-            for id in ids {
-                let d = seg.doc(id);
-                if d.flag == crate::seg::SKIPPED && !shadow.contains(d.path) && in_sub(d.path) {
-                    cands.push(st.cfg.root.join(d.path));
-                }
+        let listed = seg.postings(crate::seg::SKIP_KEY);
+        let ids: Box<dyn Iterator<Item = u32>> =
+            if listed.is_empty() { Box::new(0..seg.ndocs as u32) } else { Box::new(listed.into_iter()) };
+        for id in ids {
+            let d = seg.doc(id);
+            if d.flag == crate::seg::SKIPPED
+                && (include_binary || d.size > st.cfg.max_filesize)
+                && !shadow.contains(d.path)
+                && in_sub(d.path)
+            {
+                cands.push(st.cfg.root.join(d.path));
             }
         }
         if si > 0 {
