@@ -74,7 +74,7 @@ other workloads:
 | kernel replace (28 files, 49 hits) | `rg -l \| xargs sed -i` 121 ms | 54 ms |
 | home `find config` (1.84M entries) | `find` 2377 ms, `fd` 207 ms | 19 ms |
 | home `du` (1.84M entries) | `du` 3018 ms | 109 ms |
-| `git status` in chromium (525k files) | 420 ms (untracked cache) | 314 ms |
+| `git status` in chromium (525k files) | 392 ms (untracked cache) | 278 ms |
 
 greppp uses its own regex engine (lazy DFA, pike VM, bitset backtracker, AVX2/SSE2 prefilters, Unicode 16). raw unindexed single-file benchmarks are in [tools/matcher-bench/large-results.md](tools/matcher-bench/large-results.md).
 

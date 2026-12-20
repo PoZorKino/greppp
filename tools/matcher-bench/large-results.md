@@ -1,6 +1,6 @@
 # One large file, counts and numbered output
 
-On December 15, 2026, gpp had a lower median elapsed time than ripgrep on **11/11 multithreaded counts**, **8/11 single-worker counts** and **8/11 single-worker numbered searches**. All counts, numbered output bytes and exit statuses agreed. Small timing differences can change between runs.
+On December 20, 2026, gpp had a lower median elapsed time than ripgrep on **11/11 multithreaded counts**, **9/11 single-worker counts** and **11/11 single-worker numbered searches**. All counts, numbered output bytes and exit statuses agreed. Small timing differences can change between runs.
 
 These CLI measurements include startup, mapping the file, searching and writing to a regular file on tmpfs. The [raw matcher benchmark](race-results.md) starts with previously split lines in memory. Parallel counting trades CPU time for latency.
 
@@ -8,33 +8,33 @@ These CLI measurements include startup, mapping the file, searching and writing 
 
 | Pattern | Lines | rg -c | gpp -c (one) | gpp -c (default, threaded) | rg -n | gpp -n (one) |
 |---|---:|---:|---:|---:|---:|---:|
-| `EXPORT_SYMBOL` | 11,069 | 102.49 | 110.11 | 51.65 | 130.59 | 135.08 |
-| `-i mutex_lock` | 6,429 | 128.42 | 125.33 | 49.00 | 162.44 | 153.07 |
-| `spin_lock\|spin_unlock\|mutex_lock` | 23,387 | 125.33 | 107.53 | 46.71 | 163.06 | 147.65 |
-| `[A-Z]{3,}_[0-9]+` | 1,185,323 | 1341.06 | 397.35 | 67.88 | 1530.37 | 590.35 |
-| `\bstatic\s+inline\b` | 24,183 | 133.68 | 106.09 | 48.30 | 177.32 | 158.69 |
-| `\w+_init\(` | 30,801 | 107.35 | 107.68 | 47.13 | 145.19 | 152.80 |
-| `^\s*#define\s+\w+\s+0x[0-9a-f]+` | 4,310,795 | 1493.83 | 1164.28 | 133.67 | 2263.36 | 1678.37 |
-| `(struct\|union)\s+\w+\s*\{` | 27,040 | 181.47 | 164.73 | 52.66 | 219.01 | 200.20 |
-| `\p{Lu}\p{Ll}+ \p{Ll}+` | 338,966 | 1297.04 | 209.73 | 50.34 | 1370.29 | 300.91 |
-| `[a-z]+\.[a-z]+@[a-z]+\.(com\|org)` | 3,367 | 1273.68 | 122.55 | 48.61 | 1297.65 | 161.33 |
-| `for \(.*;.*;.*\)` | 32,511 | 97.44 | 109.28 | 53.27 | 139.88 | 147.41 |
+| `EXPORT_SYMBOL` | 11,069 | 83.39 | 96.27 | 39.70 | 111.38 | 103.75 |
+| `-i mutex_lock` | 6,429 | 119.18 | 109.54 | 40.82 | 152.58 | 135.39 |
+| `spin_lock\|spin_unlock\|mutex_lock` | 23,387 | 118.85 | 94.25 | 39.60 | 146.68 | 128.20 |
+| `[A-Z]{3,}_[0-9]+` | 1,185,323 | 1262.87 | 364.89 | 55.19 | 1461.33 | 515.12 |
+| `\bstatic\s+inline\b` | 24,183 | 107.42 | 86.45 | 38.59 | 147.37 | 108.71 |
+| `\w+_init\(` | 30,801 | 105.08 | 103.17 | 40.72 | 123.73 | 114.52 |
+| `^\s*#define\s+\w+\s+0x[0-9a-f]+` | 4,310,795 | 1410.01 | 738.88 | 96.57 | 2118.83 | 1070.57 |
+| `(struct\|union)\s+\w+\s*\{` | 27,040 | 170.29 | 144.80 | 41.00 | 210.58 | 179.61 |
+| `\p{Lu}\p{Ll}+ \p{Ll}+` | 338,966 | 1213.33 | 187.52 | 38.81 | 1300.86 | 266.75 |
+| `[a-z]+\.[a-z]+@[a-z]+\.(com\|org)` | 3,367 | 1197.35 | 112.64 | 39.92 | 1231.06 | 148.46 |
+| `for \(.*;.*;.*\)` | 32,511 | 84.63 | 86.87 | 38.29 | 118.49 | 108.92 |
 
 ## CPU time summed across threads in milliseconds
 
 | Pattern | Lines | rg -c | gpp -c (one) | gpp -c (default, threaded) | rg -n | gpp -n (one) |
 |---|---:|---:|---:|---:|---:|---:|
-| `EXPORT_SYMBOL` | 11,069 | 101.14 | 107.11 | 300.52 | 129.10 | 130.56 |
-| `-i mutex_lock` | 6,429 | 126.66 | 122.14 | 316.02 | 160.16 | 148.87 |
-| `spin_lock\|spin_unlock\|mutex_lock` | 23,387 | 123.37 | 105.24 | 313.90 | 161.11 | 145.77 |
-| `[A-Z]{3,}_[0-9]+` | 1,185,323 | 1322.91 | 394.53 | 606.39 | 1519.03 | 570.74 |
-| `\bstatic\s+inline\b` | 24,183 | 131.68 | 104.41 | 322.45 | 175.16 | 153.34 |
-| `\w+_init\(` | 30,801 | 106.24 | 105.44 | 303.73 | 143.70 | 149.02 |
-| `^\s*#define\s+\w+\s+0x[0-9a-f]+` | 4,310,795 | 1484.39 | 1145.15 | 1380.83 | 2239.54 | 1650.91 |
-| `(struct\|union)\s+\w+\s*\{` | 27,040 | 180.16 | 160.46 | 308.67 | 215.80 | 196.27 |
-| `\p{Lu}\p{Ll}+ \p{Ll}+` | 338,966 | 1278.87 | 205.78 | 337.89 | 1356.86 | 297.96 |
-| `[a-z]+\.[a-z]+@[a-z]+\.(com\|org)` | 3,367 | 1249.03 | 120.26 | 301.61 | 1288.06 | 159.46 |
-| `for \(.*;.*;.*\)` | 32,511 | 96.51 | 107.19 | 300.99 | 134.50 | 145.99 |
+| `EXPORT_SYMBOL` | 11,069 | 82.50 | 95.02 | 322.20 | 109.58 | 102.66 |
+| `-i mutex_lock` | 6,429 | 117.50 | 107.50 | 326.00 | 150.85 | 133.98 |
+| `spin_lock\|spin_unlock\|mutex_lock` | 23,387 | 117.55 | 93.35 | 320.35 | 145.24 | 126.88 |
+| `[A-Z]{3,}_[0-9]+` | 1,185,323 | 1257.06 | 363.16 | 588.80 | 1454.02 | 506.65 |
+| `\bstatic\s+inline\b` | 24,183 | 106.50 | 85.53 | 315.53 | 141.51 | 107.55 |
+| `\w+_init\(` | 30,801 | 103.65 | 101.89 | 325.27 | 122.29 | 113.24 |
+| `^\s*#define\s+\w+\s+0x[0-9a-f]+` | 4,310,795 | 1403.65 | 733.81 | 1181.30 | 2108.42 | 1061.28 |
+| `(struct\|union)\s+\w+\s*\{` | 27,040 | 168.96 | 143.19 | 332.51 | 208.44 | 178.10 |
+| `\p{Lu}\p{Ll}+ \p{Ll}+` | 338,966 | 1209.56 | 185.92 | 329.77 | 1294.66 | 264.66 |
+| `[a-z]+\.[a-z]+@[a-z]+\.(com\|org)` | 3,367 | 1192.60 | 111.43 | 330.39 | 1225.57 | 147.01 |
+| `for \(.*;.*;.*\)` | 32,511 | 83.73 | 85.93 | 323.43 | 116.76 | 107.52 |
 
 ## Reproduction
 
