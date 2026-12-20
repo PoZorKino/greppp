@@ -671,6 +671,9 @@ static unsigned lower(Parser *p, Node *n, unsigned next) {
     switch (n->kind) {
     case EXTENSION: {
         unsigned width = 0;
+        if (n->op == BACKREF) {
+            p->rx->needs_buffer = true;
+        }
         if (n->op == BEHIND || n->op == NOT_BEHIND) {
             width = fixed_width(n->body);
             if (width == UINT_MAX) {
@@ -686,8 +689,14 @@ static unsigned lower(Parser *p, Node *n, unsigned next) {
         return pc;
     }
     case ATOM:
+        if (ascii_in(n->set, '\n')) {
+            p->rx->needs_buffer = true;
+        }
         return emit(p, CHARACTER, next, 0, n->set);
     case LOOK:
+        if (n->look == START || n->look == END) {
+            p->rx->needs_buffer = true;
+        }
         return emit(p, ASSERT, next, n->look, NULL);
     case CAPTURE: {
         if (p->probing) {
@@ -839,6 +848,12 @@ static unsigned required(Node *n) {
 
 unsigned rx_required(const Rx *rx) {
     return rx->required;
+}
+
+// Line-local -U searches count matching lines. Only newline-capable
+// instructions and whole-input assertions need the complete subject.
+bool rx_needs_buffer(const Rx *rx) {
+    return rx->needs_buffer;
 }
 
 static Node *strip(Node *n) {

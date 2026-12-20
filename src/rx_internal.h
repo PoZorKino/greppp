@@ -138,6 +138,7 @@ struct Rx {
     unsigned minimum;
     unsigned char required;
     bool anchored;
+    bool needs_buffer;
     const CharSet *run;
     unsigned run_length;
     bool boundaries;

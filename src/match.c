@@ -2,16 +2,23 @@
 
 static GString *expression(bool fixed) {
     GString *pat = g_string_new(NULL);
+    bool group = opt.patterns->len > 1;
     each (i, opt.patterns) {
         if (i) {
             g_string_append_c(pat, '|');
         }
         const char *p = item(opt.patterns, i);
+        if (group) {
+            g_string_append(pat, "(?:");
+        }
         if (fixed) {
             g_autofree char *lit = rx_escape(p);
             g_string_append(pat, lit);
         } else {
             g_string_append(pat, p);
+        }
+        if (group) {
+            g_string_append_c(pat, ')');
         }
     }
     return pat;
@@ -107,26 +114,14 @@ static char **plan(bool fixed, char **required) {
     return (char **)g_ptr_array_free(g_steal_pointer(&parts), false);
 }
 
-// Keep the line-counting semantics of -U for expressions known to stay on
-// a single line. Unknown escapes and extended constructs need the full input.
-static bool needs_buffer(const char *pattern, bool fixed) {
-    if (!opt.multi) {
-        return false;
-    }
-    if (opt.cmd == REPLACE || strchr(pattern, '\n')) {
-        return true;
-    }
+static bool has_upper(const char *pattern, bool fixed) {
     if (fixed) {
-        return false;
+        return upper(pattern);
     }
-    for (const char *p = pattern; *p; p++) {
+    for (const char *p = pattern; *p; p = g_utf8_next_char(p)) {
         if (*p == '\\' && p[1]) {
             p++;
-            if (g_ascii_isalnum(*p) && !strchr("wdbBShtr", *p)) {
-                return true;
-            }
-        } else if ((*p == '[' && (p[1] == '^' || p[1] == ':')) ||
-                   (*p == '(' && p[1] == '?' && p[2] != ':')) {
+        } else if (g_unichar_isupper(g_utf8_get_char(p))) {
             return true;
         }
     }
@@ -156,7 +151,7 @@ Matcher compile(void) {
         }
     }
     each (i, opt.patterns) {
-        if (upper(item(opt.patterns, i))) {
+        if (has_upper(item(opt.patterns, i), fixed)) {
             opt.smart = false;
         }
     }
@@ -168,9 +163,9 @@ Matcher compile(void) {
         if (m.bytes) {
             p += 5;
         }
-        m.across = needs_buffer(p, fixed);
         m.rx = rx_compile(p, fold, m.bytes, opt.word);
         if (m.rx) {
+            m.across = opt.multi && (opt.cmd == REPLACE || rx_needs_buffer(m.rx));
             m.pattern = g_strdup(p);
             break;
         }

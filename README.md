@@ -74,7 +74,11 @@ Search, replacement and `find --regex` use the same built-in engine. It supports
 
 Use `-P` or `--strict-regex` to reject invalid or unsupported search expressions. By default, searches warn and retry them as literal text. Replacement and filename regexes always reject invalid patterns. Empty matches advance by Unicode character to keep UTF-8 intact.
 
-Linux uses inotify and periodically reconciles directory contents. If the daemon reaches `fs.inotify.max_user_watches`, it rescans every 30 seconds. Other systems poll for updates. The names index includes hidden and ignored entries. Content indexing reads local `.gitignore`, `.ignore` and root `.git/info/exclude` rules. The glob implementation covers common cases and has differences from Git for nested wildcards and escaped patterns.
+Linux uses inotify and periodically reconciles directory contents. If the daemon reaches `fs.inotify.max_user_watches`, it rescans every 30 seconds. Other systems poll for updates.
+
+The names index includes hidden and ignored entries. Content scans inherit `.gitignore` and `.ignore` rules up to the repository root, including its `.git/info/exclude`. A pattern like `src/**/a.txt` covers both `src/a.txt` and deeper paths. Some escaped patterns and nested wildcards can still differ from Git. Run `gpp index DIR` to refresh an older index after changing parent rules.
+
+`gpp replace` resolves all explicit paths before writing. Directory replacements recheck current ignore rules even when the index is stale. Explicitly named files and indexes built with `--no-ignore` bypass these rules.
 
 ## Limitations
 

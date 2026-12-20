@@ -401,6 +401,21 @@ bool print_matches(Matcher *m, const char *name, const char *data, size_t len, b
                   (!opt.json && !opt.only && !opt.replacement && !opt.color);
     if (m->across) {
         matches(m, hits, data, len, 0, false);
+        if (!opt.invert && opt.limit < hits->len) {
+            // Only the first limit matches can select lines. Keep other
+            // spans on the last selected line for -o and highlighting,
+            // without letting a later match extend into another line.
+            unsigned keep = opt.limit;
+            size_t last = g_array_index(hits, Match, keep - 1).end;
+            if (!last || data[last - 1] != '\n') {
+                const char *nl = memchr(data + last, '\n', len - last);
+                size_t boundary = nl ? (size_t)(nl - data) : len;
+                while (keep < hits->len && g_array_index(hits, Match, keep).end <= boundary) {
+                    keep++;
+                }
+            }
+            g_array_set_size(hits, keep);
+        }
     }
     bool skip = !opt.before && !opt.after && filter_safe(&m->filter, data, len);
     unsigned number = 0;

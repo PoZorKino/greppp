@@ -20,6 +20,11 @@ unicode_empty = {
 bad = 0
 n = 0
 scan_cases = [
+    # The following newline could begin a second match. It must not
+    # extend the first selected line after the multiline limit is reached.
+    (b"xfoo\nfoo abc foo\n", r"\Dfoo", ["-U", "-m1"]),
+    (b"xfoo xfoo\nfoo abc foo\n", r"\Dfoo", ["-U", "-m1", "-o"]),
+    (b"foo\nbar\nfoo\nbar\n", r"foo\nbar", ["-U", "-m1"]),
     (b"aac\nax\n", "(a)x|(a)(c)", ["-o", "-r", "[$1|$3]"]),
     (b"abbc\nababc\n", "ab+c", ["-o"]),
     (b"aabbbb\nabb\n", "ab{2,3}", ["-o"]),

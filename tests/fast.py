@@ -116,4 +116,107 @@ with tempfile.TemporaryDirectory() as tmp:
     assert run("-c", "red_tail|red_other", large) == b"2\n"
     assert run("-c", "red_tail|red_other|red_not_here", large) == b"2\n"
 
+with tempfile.TemporaryDirectory() as tmp:
+    tree = Path(tmp) / "repo"
+    env = dict(os.environ, GPP_INDEX_DIR=str(Path(tmp) / "cache"), GPP_NO_DAEMON="1",
+               GPP_CONFIG_PATH=os.devnull, PWD=str(tree))
+    (tree / ".git/info").mkdir(parents=True)
+    (tree / "src/nested/deeper").mkdir(parents=True)
+    (tree / "src/blocked").mkdir()
+    (tree / ".git/info/exclude").write_text("/src/excluded.txt\n")
+    (tree / ".ignore").write_text("extra.txt\n")
+    rules = tree / ".gitignore"
+    rules.write_text("/src/parent.txt\nsrc/**/a.txt\nsrc/blocked/\nsrc/**/b*.txt\n")
+    (tree / "src/nested/.gitignore").write_text("!back.txt\n")
+    protected = ["parent.txt", "excluded.txt", "extra.txt", "a.txt", "nested/a.txt",
+                 "nested/deeper/a.txt", "blocked/inside.txt", "nested/bad.txt"]
+    visible = ["keep.txt", "nested/back.txt", "nested/deeper/other.txt"]
+    for name in protected + visible:
+        (tree / "src" / name).write_text("abc\n")
+
+    # Check an unindexed subdirectory without starting a background indexer.
+    preview = run("replace", "--dry-run", "abc", "xyz", "src")
+    assert preview.count(b"- abc") == len(visible), preview
+    assert not run("replace", "--dry-run", "abc", "xyz", "src/blocked", status=1)
+    run("index", "src")
+    assert sorted(run("--files", "src").decode().splitlines()) == sorted("src/" + p for p in visible)
+    run("replace", "abc", "xyz", "src")
+    for name in protected:
+        assert (tree / "src" / name).read_text() == "abc\n", name
+    for name in visible:
+        assert (tree / "src" / name).read_text() == "xyz\n", name
+
+    # A newly excluded file can still be present in the existing index.
+    rules.write_text(rules.read_text() + "/src/keep.txt\n")
+    run("replace", "xyz", "abc", "src")
+    assert (tree / "src/keep.txt").read_text() == "xyz\n"
+    run("index", "--full", "--no-ignore", "src")
+    run("replace", "xyz", "abc", "src")
+    assert (tree / "src/keep.txt").read_text() == "abc\n"
+
+    # A bad later argument must prevent writes to all earlier targets.
+    run("replace", "abc", "xyz", "src/keep.txt", "missing.txt", status=2)
+    assert (tree / "src/keep.txt").read_text() == "abc\n"
+    run("replace", "abc", "xyz", "src", "missing.txt", status=2)
+    assert all((tree / "src" / p).read_text() == "abc\n" for p in visible + protected)
+
+    subject = tree / "cases"
+    subject.write_text("FOO\nBAR\nbar\n")
+    assert run("-e", "(?i)foo", "-e", "bar", subject) == b"FOO\nbar\n"
+    assert run("-S", r"\Afoo", subject) == b"FOO\n"
+    assert run("-S", "Foo", subject, status=1) == b""
+    subject.write_text("abc abc\nABC ABC\n")
+    for pattern in ("(?i)abc", "(?i:abc)", "(?<name>[a-zA-Z]+)", r"\p{L}+"):
+        assert run("-Uc", pattern, subject) == b"2\n", pattern
+    assert run("-Uc", r"abc\nABC", subject) == b"1\n"
+    assert run("-Uc", r"\Aabc", subject) == b"1\n"
+    assert run("-Uc", r"abc|\s", subject) == b"6\n"
+
+    # Rust prints the line after the limit as context even if a later
+    # match would cross the newline. ripgrep uses a match prefix here.
+    subject.write_text("xfoo\nfoo abc foo\n")
+    assert run("-U", "-m1", "-n", "-A1", r"\Dfoo", subject) == b"1:xfoo\n2-foo abc foo\n"
+
+    # Reopen directories at every depth, then allow only header files.
+    headers = tree / "headers"
+    (headers / "include/arm64").mkdir(parents=True)
+    (headers / ".gitignore").write_text("*\n!/**/\n!*.h\n")
+    (headers / "include/arm64/timer.h").write_text("abc\n")
+    (headers / "include/arm64/timer.c").write_text("abc\n")
+    run("index", "headers")
+    assert run("--files", "headers") == b"headers/include/arm64/timer.h\n"
+    run("replace", "abc", "xyz", "headers")
+    assert (headers / "include/arm64/timer.h").read_text() == "xyz\n"
+    assert (headers / "include/arm64/timer.c").read_text() == "abc\n"
+
+    # A space escaped at the end of a rule is part of the filename.
+    spaces = tree / "spaces"
+    spaces.mkdir()
+    (spaces / ".gitignore").write_bytes(b"protected\\  \r\nordinary   \n")
+    for name in ("protected ", "protected", "ordinary", "ordinary "):
+        (spaces / name).write_text("abc\n")
+    run("index", "spaces")
+    assert sorted(run("--files", "spaces").splitlines()) == [
+        b"spaces/ordinary ", b"spaces/protected"]
+    run("replace", "abc", "xyz", "spaces")
+    assert (spaces / "protected ").read_text() == "abc\n"
+    assert (spaces / "ordinary").read_text() == "abc\n"
+    assert (spaces / "protected").read_text() == "xyz\n"
+    assert (spaces / "ordinary ").read_text() == "xyz\n"
+
+    # Each expanded alternative must remain anchored, including negations
+    # that would otherwise make ignored nested files eligible for replacement.
+    braces = tree / "braces"
+    (braces / "sub").mkdir(parents=True)
+    for folder in (braces, braces / "sub"):
+        for name in ("a.txt", "b.txt"):
+            (folder / name).write_text("abc\n")
+    (braces / ".gitignore").write_text("*.txt\n!/{a,b}.txt\n")
+    run("index", "braces")
+    assert sorted(run("--files", "braces").splitlines()) == [b"braces/a.txt", b"braces/b.txt"]
+    run("replace", "abc", "xyz", "braces")
+    for name in ("a.txt", "b.txt"):
+        assert (braces / name).read_text() == "xyz\n"
+        assert (braces / "sub" / name).read_text() == "abc\n"
+
 print("parallel and incremental search passed")

@@ -363,6 +363,20 @@ int search(void) {
     if (!opt.paths->len) {
         g_ptr_array_add(opt.paths, pipe_input ? "-" : ".");
     }
+    // Resolve every explicit replacement target before the first write.
+    // Keep the resolved paths so a later argument isn't resolved twice.
+    g_autoptr(GPtrArray) targets = NULL;
+    if (opt.cmd == REPLACE) {
+        targets = g_ptr_array_new_with_free_func(g_free);
+        each (i, opt.paths) {
+            char *path = canonical(item(opt.paths, i));
+            struct stat st;
+            if (stat(path, &st) || !(S_ISDIR(st.st_mode) || S_ISREG(st.st_mode))) {
+                fail("cannot replace in %s", path);
+            }
+            g_ptr_array_add(targets, path);
+        }
+    }
     bool single = opt.paths->len == 1 && (eq(item(opt.paths, 0), "-") ||
                                           g_file_test(item(opt.paths, 0), G_FILE_TEST_IS_REGULAR));
     s.filenames = opt.filenames > 0 || (!opt.filenames && !single);
@@ -373,7 +387,8 @@ int search(void) {
             process(&s, NULL, false);
             continue;
         }
-        g_autofree char *path = canonical(arg);
+        g_autofree char *resolved = targets ? NULL : canonical(arg);
+        char *path = targets ? item(targets, i) : resolved;
         bool dir = g_file_test(path, G_FILE_TEST_IS_DIR);
         g_autoptr(GPtrArray) files = NULL;
         if (dir) {

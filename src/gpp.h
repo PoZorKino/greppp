@@ -88,6 +88,7 @@ typedef struct {
 void walk(Walk *w, const char *root);
 void walk_index(Walk *w, const char *root);
 void walk_change(Walk *w, const char *root, const char *file);
+void filter_replacements(const char *root, GPtrArray *files);
 void update_paths(const char *root, bool names, int fd, GHashTable *paths);
 #ifdef __CYGWIN__
 typedef struct {

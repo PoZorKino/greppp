@@ -570,6 +570,14 @@ GPtrArray *candidates(const char *path, Literals literals, PublishFiles publish,
 
     g_autoptr(GPtrArray) list = segments(id);
     select_files(list, path, literals, files, publish, data);
+    if (opt.cmd == REPLACE && files->len) {
+        sqlite3_stmt *config = for_root("SELECT no_ignore FROM roots WHERE id=?", id);
+        bool use_rules = !step(config) || !SQLINT(config, 0);
+        sqlite3_finalize(config);
+        if (use_rules) {
+            filter_replacements(path, files);
+        }
+    }
     return files;
 }
 

@@ -13,6 +13,7 @@ void rx_release(RxScratch *scratch);
 int rx_group(const Rx *rx, const char *name);
 unsigned rx_groups(const Rx *rx);
 unsigned rx_required(const Rx *rx);
+bool rx_needs_buffer(const Rx *rx);
 
 typedef struct {
     const char *data;
