@@ -89,6 +89,7 @@ void rx_release(RxScratch *s) {
     if (!s) {
         return;
     }
+    rx_batch_free(s->batch);
     if (s->cache) {
         for (unsigned i = 1; i <= s->cache->count; i++) {
             g_free(s->cache->states[i]->pc);
@@ -169,6 +170,7 @@ static bool closure(RxScratch *s, unsigned pc, unsigned before, unsigned c, size
             case ATOMIC_GROUP:
             case GUARD:
             case BACKREF:
+            case WORD_RUN:
             case RUN:
                 g_assert_not_reached();
             case CHARACTER:
@@ -418,6 +420,7 @@ static bool execute(Search *search, unsigned pc, size_t pos, size_t *end) {
             }
             continue;
         }
+        case WORD_RUN:
         case RUN:
             g_assert_not_reached();
         }

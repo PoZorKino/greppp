@@ -189,6 +189,14 @@ Matcher compile(void) {
         }
         if (m.filter.text && eq(m.pattern, m.filter.text)) {
             m.filter.exact = true;
+        } else if (m.literals.required && !fold && !opt.word &&
+                   m.filter.text == m.literals.alternatives[0]) {
+            g_autofree char *left = rx_escape(m.filter.text);
+            g_autofree char *right = rx_escape(m.literals.required);
+            g_autofree char *ordered = g_strconcat(left, ".*", right, NULL);
+            if (eq(m.pattern, ordered)) {
+                m.filter.following = m.literals.required;
+            }
         } else if (!opt.word && m.filter.text && !m.filter.folded && m.literals.alternatives[1] &&
                    !strchr(m.pattern, '\n')) {
             g_autofree char *joined = g_strjoinv("|", m.literals.alternatives);

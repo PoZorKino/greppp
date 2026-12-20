@@ -1,18 +1,24 @@
 # Native regex engine comparison
 
-The reference is the original `engine::Regex::is_match` from Rust 1.0.1 (`56e3b2b`). The candidate is the C engine's `rx_test`. Both ran on core 1 of the same Core Ultra 7 258V using the [CLI comparison](parity.md) toolchains. These timings cover line selection. They exclude compilation, line splitting, process startup, indexing, printing and capture extraction.
+The reference is the original single-threaded `engine::Regex::is_match` from Rust 1.0.1 (`56e3b2b`). We measured three C modes on the [same machine as the CLI comparison](parity.md). The one-line driver calls `rx_test` per line. The batch driver calls `rx_select` with the same pre-split input. The Rust driver and both single-worker C modes ran on core 1. The eight-worker C run used all eight CPUs and measures parallel throughput.
 
-Each cell sums the median milliseconds for each pattern over 11 timed passes after one warm-up. Each pass collects matching line numbers. The C harness checks its warm-up line numbers against ripgrep and rejects literal fallback. All 148 hit counts also agreed with the Rust engine on each corpus.
+Speedup is Rust time divided by C time. The geometric mean gives each pattern and corpus combination equal weight. The total column divides summed Rust times by summed C times. The last column counts cases at least 10% faster than Rust.
 
-| Suite | Patterns | Mixed Rust | Mixed C | Kernel Rust | Kernel C |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| cases | 16 | 3.020 | 2.358 | 13.253 | 13.184 |
-| complex | 16 | 3.503 | 2.953 | 13.125 | 12.828 |
-| vm | 8 | 5.827 | 3.438 | 9.279 | 7.643 |
-| wide | 108 | 59.759 | 48.828 | 104.087 | 102.894 |
-| Total | 148 | 72.110 | 57.577 | 139.744 | 136.549 |
+| C mode | Corpus | Geometric mean | Total | Minimum | ≥1.10× |
+| --- | --- | ---: | ---: | ---: | ---: |
+| One line, 1 worker | mixed | 1.368× | 1.646× | 0.574× | 79/148 |
+| One line, 1 worker | source | 1.209× | 1.222× | 0.728× | 89/148 |
+| One line, 1 worker | both | 1.286× | 1.340× | 0.574× | 168/296 |
+| Batch, 1 worker | mixed | 1.569× | 1.742× | 0.528× | 102/148 |
+| Batch, 1 worker | source | 3.013× | 1.973× | 0.790× | 128/148 |
+| Batch, 1 worker | both | 2.174× | 1.888× | 0.528× | 230/296 |
+| Batch, 8 workers | mixed | 5.196× | 6.665× | 1.828× | 148/148 |
+| Batch, 8 workers | source | 10.500× | 7.740× | 1.509× | 148/148 |
+| Batch, 8 workers | both | 7.386× | 7.335× | 1.509× | 296/296 |
 
-C took 20.2% less time on the 12,000 mixed lines and 2.3% less on the first 60,000 lines of the kernel corpus. The smaller difference is sensitive to system load. Weighting patterns equally, the geometric mean C/Rust ratios were 0.929 and 0.945. C was faster on 73 mixed patterns and 92 kernel patterns. Individual expressions can still be slower. For example, `(?i)timeout|denied|refused|failed` took about 2.37 ms in C and 0.98 ms in Rust on kernel source.
+The parallel batch run cleared both targets on both corpora. With one worker, individual cases still missed the 1.10× floor. The [per-pattern results](engine-times.csv) include every round's median time in milliseconds and the speedups. The `mixed` corpus contains 12,000 generated lines. The `source` corpus contains the first 60,000 lines of the kernel sample.
+
+Each of five rounds reran Rust and all C modes for every suite, alternating the driver order. Each timing is the median of 15 passes after one warm-up. The table uses the median of the five round medians for each pattern. Each pass collects matching line numbers. C checks them against ripgrep and rejects literal fallback. The comparison also checks hit counts against Rust. Timings exclude compilation, line splitting, process and worker startup, indexing, printing and capture extraction.
 
 ## Reproduce on Linux
 
@@ -64,15 +70,9 @@ RS
 rustc --edition 2021 -Copt-level=3 -Clto=fat -Ccodegen-units=1 -Cpanic=abort \
     "$work/src/binbench.rs" -o "$work/rust-rx" \
     --extern memchr="$(find "$work/target/release/deps" -name 'libmemchr*.rlib' -print -quit)"
-for data in source mixed; do
-    for patterns in "$suite"/*.txt; do
-        base="$work/$data-$(basename "$patterns")"
-        taskset -c "$core" "$work/rust-rx" "$work/$data" "$patterns" 11 > "$base.rust"
-        taskset -c "$core" target/release/matcher-bench "$work/$data" "$patterns" 11 > "$base.c"
-        diff <(cut -f1,2 "$base.rust") <(tail -n +2 "$base.c" | cut -f1,2)
-        for result in "$base.rust" "$base.c"; do
-            awk -F '\t' '{sum += $3} END {print FILENAME, sum}' "$result"
-        done
-    done
-done
+python3 "$suite/compare.py" "$work/rust-rx" "$work/mixed" "$work/source" \
+    --core "$core" --workers 8 --rounds 5 --runs 15 --check batch \
+    --output "$work/engine-times.csv"
 ```
+
+Use `--check single` or `--check serial_batch` to enforce the same thresholds for a single-worker mode. A check writes the CSV and exits unsuccessfully if any corpus falls below 1.25× geometric mean or 1.10× minimum. Omit `--check` to report all results without enforcing a threshold.

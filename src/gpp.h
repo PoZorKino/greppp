@@ -70,7 +70,8 @@ typedef struct {
     char *required;
 } Literals;
 
-GPtrArray *candidates(const char *path, Literals literals);
+typedef void (*PublishFiles)(GPtrArray *files, void *data);
+GPtrArray *candidates(const char *path, Literals literals, PublishFiles publish, void *data);
 unsigned workers(void);
 void parallel_for(unsigned count, void (*run)(unsigned, void *), void *data);
 void watch_dir(int fd, const char *path);

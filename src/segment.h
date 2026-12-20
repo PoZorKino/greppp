@@ -49,6 +49,7 @@ GPtrArray *segments(int64_t root);
 const char *doc_path(const Segment *s, unsigned i);
 unsigned lower_bound(const Segment *s, const char *path);
 void write_segment(int64_t root, GArray *entries, bool names, int64_t limit);
-void select_files(GPtrArray *segments, const char *path, Literals literals, GPtrArray *files);
+void select_files(GPtrArray *segments, const char *path, Literals literals, GPtrArray *files,
+                  PublishFiles publish, void *data);
 void discard_segments(int64_t root);
 void clean_segments(void);

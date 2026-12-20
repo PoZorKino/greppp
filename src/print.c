@@ -146,41 +146,61 @@ typedef struct {
     int64_t count;
     unsigned lines;
     GArray *results;
+    GString *saved;
     bool binary_check;
     const char *nul;
 } Chunk;
 
 typedef struct {
     Chunk *chunks;
+    int fd;
+    const char *data;
     const char *end;
     unsigned count;
     int next;
     Matcher matchers[32];
 } Split;
 
-// Workers retain only matching line spans. The consumer visits chunks in
-// order and adds their line counts to produce global line numbers.
-static void scan_chunk(unsigned i, Split *split, Matcher *m) {
+enum { READ_BLOCK = 128 * 1024, OVERLAP = 512 };
+
+// Workers normally reuse a small private read buffer. The extra byte
+// before a block resolves ownership of its first line. If the final
+// line extends beyond the overlap, scan this block from the mapping.
+static void scan_chunk(unsigned i, Split *split, Matcher *m, char *buffer) {
     Chunk *chunk = split->chunks + i;
-    const char *p = chunk->start, *end = chunk->end;
-    // Each worker owns the lines starting in its byte interval. Resolve
-    // the boundaries here so the caller needn't fault in all chunks first.
+    const char *begin = chunk->start, *end = chunk->end, *limit = split->end;
+    size_t width = end - begin;
+    if (buffer) {
+        size_t extra = MIN((size_t)(limit - end), OVERLAP);
+        unsigned before = i != 0;
+        size_t size = before + width + extra;
+        ssize_t got = pread(split->fd, buffer, size, begin - split->data - before);
+        if (got == (ssize_t)size) {
+            const char *tail = buffer + before + width;
+            if (tail[-1] == '\n' || limit - end <= OVERLAP || memchr(tail, '\n', extra)) {
+                begin = buffer + before;
+                end = tail;
+                limit = tail + extra;
+            }
+        }
+    }
+    const char *p = begin;
     if (i && p[-1] != '\n') {
         const char *nl = memchr(p, '\n', end - p);
         if (!nl) {
             return;
         }
-        chunk->start = p = nl + 1;
+        p = nl + 1;
     }
-    if (end < split->end && end[-1] != '\n') {
-        const char *nl = memchr(end, '\n', split->end - end);
-        end = nl ? nl + 1 : split->end;
+    if (end < limit && end[-1] != '\n') {
+        const char *nl = memchr(end, '\n', limit - end);
+        end = nl ? nl + 1 : limit;
     }
-
     if (chunk->binary_check) {
-        chunk->nul = memchr(p, 0, end - p);
-        if (chunk->nul) {
-            end = chunk->nul;
+        const char *nul = memchr(p, 0, end - p);
+        if (nul) {
+            chunk->nul = chunk->start + (nul - begin);
+            end = nul;
             while (end > p && end[-1] != '\n') {
                 end--;
             }
@@ -212,9 +232,15 @@ static void scan_chunk(unsigned i, Split *split, Matcher *m) {
                     chunk->lines += newlines(counted, p - counted);
                     counted = p;
                 }
-                Line line = {.start = p - chunk->start,
-                             .end = p - chunk->start + n,
-                             .number = chunk->lines + 1};
+                size_t offset = p - begin;
+                if (begin != chunk->start) {
+                    if (!chunk->saved) {
+                        chunk->saved = g_string_sized_new(512);
+                    }
+                    offset = chunk->saved->len;
+                    g_string_append_len(chunk->saved, p, n);
+                }
+                Line line = {.start = offset, .end = offset + n, .number = chunk->lines + 1};
                 g_array_append_val(chunk->results, line);
             }
         }
@@ -227,46 +253,92 @@ static void scan_chunk(unsigned i, Split *split, Matcher *m) {
 
 static void run_chunks(unsigned worker, void *arg) {
     Split *split = arg;
+    g_autofree char *buffer = split->fd >= 0 ? g_malloc(READ_BLOCK + OVERLAP + 1) : NULL;
     for (;;) {
         unsigned i = g_atomic_int_add(&split->next, 1);
         if (i >= split->count) {
             break;
         }
-        scan_chunk(i, split, &split->matchers[worker]);
+        scan_chunk(i, split, &split->matchers[worker], buffer);
     }
 }
 
 // Format plain output in batches to avoid taking the stdio lock three
 // times for every matching line.
 static void append_line(GString *out, unsigned number, const char *text, size_t len) {
+    char digits[16];
+    char *p = digits + sizeof digits;
     if (opt.numbers) {
-        char digits[16];
-        char *p = digits + sizeof digits;
         *--p = ':';
         do {
             *--p = '0' + number % 10;
             number /= 10;
         } while (number);
-        g_string_append_len(out, p, digits + sizeof digits - p);
     }
-    g_string_append_len(out, text, len);
-    g_string_append_c(out, '\n');
+    size_t prefix = digits + sizeof digits - p, old = out->len;
+    g_string_set_size(out, old + prefix + len + 1);
+    char *dest = out->str + old;
+    memcpy(dest, p, prefix);
+    memcpy(dest + prefix, text, len);
+    dest[prefix + len] = '\n';
 }
 
-bool print_large(Matcher *m, const char *data, size_t len, bool binary_check) {
-    // Leave enough independent work for uneven match densities and CPUs.
-    enum { PER_WORKER = 4 };
+// Medium inputs can amortize the worker startup cost but are too small
+// to divide into many large chunks. Keep temporary space independent of
+// file size and preserve input order across successive batches.
+bool print_batches(Matcher *m, const char *data, size_t len) {
+    enum { CAPACITY = 16384 };
 
-    unsigned jobs = workers() * PER_WORKER;
-    size_t width = MAX(256 * 1024, len / jobs + (len % jobs != 0));
+    g_autofree RxLine *lines = g_new(RxLine, CAPACITY);
+    g_autofree unsigned *hits = g_new(unsigned, CAPACITY);
+    g_autoptr(GString) out = g_string_new(NULL);
+    size_t base = 0, total = 0;
+    const char *end = data + len;
+    while (data < end) {
+        unsigned n = 0;
+        while (n < CAPACITY && data < end) {
+            const char *nl = memchr(data, '\n', end - data);
+            lines[n++] = (RxLine){data, (size_t)((nl ? nl : end) - data)};
+            data = nl ? nl + 1 : end;
+        }
+        unsigned count = rx_select(m->scratch, lines, n, hits);
+        total += count;
+        if (!opt.count) {
+            for (unsigned i = 0; i < count; i++) {
+                RxLine line = lines[hits[i] - 1];
+                append_line(out, base + hits[i], line.data, line.len);
+                if (out->len >= 65536) {
+                    fwrite(out->str, 1, out->len, stdout);
+                    g_string_truncate(out, 0);
+                }
+            }
+        }
+        base += n;
+    }
+    if (out->len) {
+        fwrite(out->str, 1, out->len, stdout);
+    }
+    if (opt.count && total) {
+        printf("%zu\n", total);
+    }
+    return total != 0;
+}
+
+bool print_large(Matcher *m, const char *data, size_t len, bool binary_check, int fd) {
+    // Leave enough independent work for uneven match densities and CPUs.
+    unsigned jobs = workers() * 4;
+    if (len > 512u * 1024 * 1024) {
+        fd = -1;
+    }
+    size_t width = fd >= 0 ? READ_BLOCK : MAX(256 * 1024, len / jobs + (len % jobs != 0));
     unsigned n = 0;
-    _Alignas(64) Chunk chunks[32 * PER_WORKER];
+    g_autofree Chunk *chunks = g_new0(Chunk, 1 + (len - 1) / width);
     for (size_t pos = 0; pos < len;) {
         const char *end = data + pos + MIN(width, len - pos);
         chunks[n++] = (Chunk){.start = data + pos, .end = end, .binary_check = binary_check};
         pos = end - data;
     }
-    Split split = {.chunks = chunks, .end = data + len, .count = n};
+    Split split = {.fd = fd, .data = data, .chunks = chunks, .end = data + len, .count = n};
     unsigned threads = MIN(workers(), n);
     for (unsigned i = 0; i < threads; i++) {
         split.matchers[i] = worker_matcher(m);
@@ -289,7 +361,8 @@ bool print_large(Matcher *m, const char *data, size_t len, bool binary_check) {
             if (c->results) {
                 for (unsigned j = 0; j < c->results->len; j++) {
                     Line l = g_array_index(c->results, Line, j);
-                    append_line(out, base + l.number, c->start + l.start, l.end - l.start);
+                    const char *bytes = c->saved ? c->saved->str : c->start;
+                    append_line(out, base + l.number, bytes + l.start, l.end - l.start);
                     if (out->len >= 65536) {
                         fwrite(out->str, 1, out->len, stdout);
                         g_string_truncate(out, 0);
@@ -303,6 +376,9 @@ bool print_large(Matcher *m, const char *data, size_t len, bool binary_check) {
         }
         if (c->results) {
             g_array_unref(c->results);
+            if (c->saved) {
+                g_string_free(c->saved, true);
+            }
         }
     }
     if (out->len) {
@@ -332,9 +408,11 @@ bool print_matches(Matcher *m, const char *name, const char *data, size_t len, b
     size_t through = 0;
     int64_t count = 0;
     for (size_t start = 0; start < len;) {
+        bool certain = false;
         if (skip) {
-            const char *candidate = next_line(&m->filter, data + start, len - start,
-                                              (opt.numbers || opt.json) ? &number : NULL);
+            const char *candidate =
+                candidate_line(&m->filter, data + start, len - start,
+                               (opt.numbers || opt.json) ? &number : NULL, &certain);
             if (!candidate) {
                 break;
             }
@@ -346,7 +424,7 @@ bool print_matches(Matcher *m, const char *name, const char *data, size_t len, b
         if (!m->across) {
             size_t n = end - start - (nl != NULL);
             if (simple) {
-                if (line_matches(m, data + start, n)) {
+                if (certain || line_matches(m, data + start, n)) {
                     Match selected = {.start = start, .end = start + n};
                     g_array_append_val(hits, selected);
                 }

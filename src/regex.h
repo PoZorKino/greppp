@@ -13,6 +13,17 @@ void rx_release(RxScratch *scratch);
 int rx_group(const Rx *rx, const char *name);
 unsigned rx_groups(const Rx *rx);
 unsigned rx_required(const Rx *rx);
+
+typedef struct {
+    const char *data;
+    size_t len;
+} RxLine;
+
+// Return one-based matching line numbers in input order. The output
+// buffer must have space for count entries. Lines are consecutive slices
+// of a single buffer, separated by exactly one LF excluded from len.
+unsigned rx_select(RxScratch *scratch, const RxLine *lines, unsigned count, unsigned *out);
+
 // Boolean search of one line, with the LF separator excluded.
 bool rx_test(RxScratch *scratch, const char *text, size_t len);
 const size_t *rx_find(RxScratch *scratch, const char *text, size_t len, size_t start);

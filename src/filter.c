@@ -298,6 +298,24 @@ __attribute__((target("avx2"))) static const char *vector_find(const Filter *f, 
     __m256i mask = _mm256_set1_epi8(fold);
     __m256i a = _mm256_set1_epi8(f->text[f->left] | fold);
     __m256i b = _mm256_set1_epi8(f->text[f->right] | fold);
+    // Most of a source file contains neither literal. Check four vectors
+    // per branch and return to the ordered scan at the first possible hit.
+    if (!fold) {
+        while (n >= 127 + f->len) {
+            __m256i any = _mm256_setzero_si256();
+            for (unsigned i = 0; i < 128; i += 32) {
+                __m256i x = _mm256_loadu_si256((const void *)(p + i + f->left));
+                __m256i y = _mm256_loadu_si256((const void *)(p + i + f->right));
+                __m256i hit = _mm256_and_si256(_mm256_cmpeq_epi8(x, a), _mm256_cmpeq_epi8(y, b));
+                any = _mm256_or_si256(any, hit);
+            }
+            if (_mm256_movemask_epi8(any)) {
+                break;
+            }
+            p += 128;
+            n -= 128;
+        }
+    }
     while (n >= 31 + f->len) {
         __m256i x = _mm256_loadu_si256((const __m256i *)(p + f->left));
         __m256i y = _mm256_loadu_si256((const __m256i *)(p + f->right));
@@ -320,6 +338,14 @@ __attribute__((target("avx2"))) static const char *vector_find(const Filter *f, 
 __attribute__((target("avx2,popcnt"))) static unsigned line_count(const char *p, size_t n) {
     unsigned count = 0;
     __m256i lf = _mm256_set1_epi8('\n');
+    while (n >= 128) {
+        for (unsigned i = 0; i < 4; i++) {
+            __m256i x = _mm256_loadu_si256((const void *)(p + i * 32));
+            count += __builtin_popcount(_mm256_movemask_epi8(_mm256_cmpeq_epi8(lf, x)));
+        }
+        p += 128;
+        n -= 128;
+    }
     while (n >= 32) {
         __m256i x = _mm256_loadu_si256((const __m256i *)p);
         count += __builtin_popcount(_mm256_movemask_epi8(_mm256_cmpeq_epi8(lf, x)));
@@ -420,6 +446,25 @@ const char *candidate_line(const Filter *f, const char *data, size_t len, unsign
             }
             hit = candidate(f, hit + 1, end - hit - 1);
         }
+    }
+    // For literal.*literal the first prefix leaves the entire remaining
+    // line available to the second literal. Let the engine handle UTF-8.
+    while (hit && f->following) {
+        const char *rest = hit + f->len;
+        const char *end = data + len;
+        const char *nl = memchr(rest, '\n', end - rest);
+        size_t n = (nl ? nl : end) - rest;
+        if (contains_bytes(rest, n, f->following, strlen(f->following))) {
+            *certain = true;
+            for (size_t i = 0; i < n; i++) {
+                if ((unsigned char)rest[i] >= 128) {
+                    *certain = false;
+                    break;
+                }
+            }
+            break;
+        }
+        hit = nl ? candidate(f, nl + 1, end - nl - 1) : NULL;
     }
     if (!hit) {
         return NULL;

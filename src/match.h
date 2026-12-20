@@ -24,6 +24,7 @@ typedef struct {
     unsigned char delimiter;
     unsigned char required;
     Branch *choices;
+    const char *following;
     bool suffix;
     bool tagged;
 } Filter;
@@ -51,7 +52,8 @@ Matcher worker_matcher(const Matcher *source);
 void free_worker(Matcher *m);
 void free_matcher(Matcher *m);
 bool print_matches(Matcher *m, const char *name, const char *data, size_t len, bool filenames);
-bool print_large(Matcher *m, const char *data, size_t len, bool binary_check);
+bool print_batches(Matcher *m, const char *data, size_t len);
+bool print_large(Matcher *m, const char *data, size_t len, bool binary_check, int fd);
 void matches(Matcher *m, GArray *hits, const char *data, size_t len, size_t offset, bool first);
 bool rewrite(Matcher *m, const char *path, const char *data, size_t len, struct stat *original,
              int64_t *total);

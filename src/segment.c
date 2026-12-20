@@ -468,7 +468,8 @@ static void query_block(Segment *s, unsigned block, unsigned count, char **needl
     }
 }
 
-void select_files(GPtrArray *list, const char *path, Literals literals, GPtrArray *files) {
+void select_files(GPtrArray *list, const char *path, Literals literals, GPtrArray *files,
+                  PublishFiles publish, void *data) {
     g_autoptr(GHashTable) shadow = g_hash_table_new(g_str_hash, g_str_equal);
     each (i, list) {
         Segment *s = g_ptr_array_index(list, i);
@@ -501,6 +502,9 @@ void select_files(GPtrArray *list, const char *path, Literals literals, GPtrArra
                     }
                     g_ptr_array_add(files, g_strdup(file));
                 }
+            }
+            if (publish && files->len >= 64) {
+                publish(files, data);
             }
         }
         if (i + 1 < list->len) {

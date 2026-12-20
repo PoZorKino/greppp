@@ -95,7 +95,7 @@ static char *decode(char *data, size_t *len) {
     return out;
 }
 
-enum { BUFFER_SIZE = 256 * 1024 };
+enum { BUFFER_SIZE = 256 * 1024, WORKER_BUFFER = 2 * 1024 * 1024 };
 
 static bool has_bom(const char *p, size_t len) {
     return (len >= 2 && (!memcmp(p, "\xff\xfe", 2) || !memcmp(p, "\xfe\xff", 2))) ||
@@ -115,7 +115,14 @@ static void print_buffer(Search *s, const char *name, const char *data, size_t l
             }
         }
     }
-    if (print_matches(&s->matcher, name, data, len, s->filenames)) {
+    // Avoid nesting a line pool inside a directory worker.
+    bool batch = !s->buffer && len >= BUFFER_SIZE && len < (4 << 20) && !s->filenames &&
+                 !s->matcher.across && opt.paths->len == 1 && !opt.quiet && !opt.files_only &&
+                 !opt.only && !opt.json && !opt.replacement && !opt.before && !opt.after &&
+                 !opt.color && !opt.invert && opt.limit == INT64_MAX &&
+                 !filter_safe(&s->matcher.filter, data, len);
+    if (batch ? print_batches(&s->matcher, data, len)
+              : print_matches(&s->matcher, name, data, len, s->filenames)) {
         s->files++;
     }
 }
@@ -140,7 +147,7 @@ static void process(Search *s, const char *path, bool explicit) {
             close(fd);
             return;
         }
-        if (st.st_size >= BUFFER_SIZE) {
+        if (st.st_size >= WORKER_BUFFER) {
             mapping = g_mapped_file_new_from_fd(fd, false, NULL);
         } else if (st.st_size > 0) {
             // Keep one read buffer per worker. On a short read or a BOM,
@@ -161,9 +168,13 @@ static void process(Search *s, const char *path, bool explicit) {
         return;
     }
     g_autoptr(GError) error = NULL;
+    int source_fd = -1;
     if (!s->buffer && path && !opt.pre && !opt.encoding && opt.cmd == SEARCH &&
         st.st_size >= BUFFER_SIZE) {
-        mapping = g_mapped_file_new(path, false, NULL);
+        source_fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (source_fd >= 0) {
+            mapping = g_mapped_file_new_from_fd(source_fd, false, NULL);
+        }
     }
     if (mapping) {
         len = g_mapped_file_get_length(mapping);
@@ -171,6 +182,10 @@ static void process(Search *s, const char *path, bool explicit) {
         if (!len || has_bom(p, len)) {
             g_clear_pointer(&mapping, g_mapped_file_unref);
         }
+    }
+    if (source_fd >= 0 && !mapping) {
+        close(source_fd);
+        source_fd = -1;
     }
     g_autofree char *owned = mapping ? NULL : load(path, &len, &error);
     char *data = mapping ? g_mapped_file_get_contents(mapping) : owned;
@@ -217,32 +232,53 @@ static void process(Search *s, const char *path, bool explicit) {
             madvise(data, len, MADV_SEQUENTIAL);
         }
 #endif
-        if (print_large(&s->matcher, data, len, !opt.text && !(explicit && opt.count))) {
+        bool found =
+            print_large(&s->matcher, data, len, !opt.text && !(explicit && opt.count), source_fd);
+        if (source_fd >= 0) {
+            close(source_fd);
+        }
+        if (found) {
             s->files++;
         }
         return;
+    }
+    if (source_fd >= 0) {
+        close(source_fd);
     }
     print_buffer(s, name, data, len, explicit);
 }
 
 typedef struct {
     Search *result;
-    GPtrArray *files;
-    int next;
+    GPtrArray *ready;
+    unsigned next, count;
+    GThread *threads[32];
     GMutex lock;
+    GCond available;
+    bool complete;
 } Batch;
 
 static gpointer worker(gpointer data) {
     Batch *batch = data;
     Search local = {.matcher = worker_matcher(&batch->result->matcher),
-                    .buffer = g_malloc(BUFFER_SIZE),
+                    .buffer = g_malloc(WORKER_BUFFER),
                     .filenames = batch->result->filenames};
     for (;;) {
-        guint i = g_atomic_int_add(&batch->next, 1);
-        if (i >= batch->files->len) {
+        const char *paths[8];
+        g_mutex_lock(&batch->lock);
+        while (batch->next == batch->ready->len && !batch->complete) {
+            g_cond_wait(&batch->available, &batch->lock);
+        }
+        unsigned n = MIN(G_N_ELEMENTS(paths), batch->ready->len - batch->next);
+        memcpy(paths, batch->ready->pdata + batch->next, n * sizeof(*paths));
+        batch->next += n;
+        g_mutex_unlock(&batch->lock);
+        if (!n) {
             break;
         }
-        process(&local, item(batch->files, i), false);
+        for (unsigned i = 0; i < n; i++) {
+            process(&local, paths[i], false);
+        }
     }
     free_worker(&local.matcher);
     g_free(local.buffer);
@@ -254,19 +290,45 @@ static gpointer worker(gpointer data) {
     return NULL;
 }
 
-static void parallel_search(Search *s, GPtrArray *files) {
-    Batch batch = {.result = s, .files = files};
-    GThread *threads[32];
-    int count = workers();
-    g_mutex_init(&batch.lock);
-    for (int i = 1; i < count; i++) {
-        threads[i] = g_thread_new("gpp", worker, &batch);
+// The producer owns the paths until all workers finish. Publish only
+// pointers under the lock since both pointer arrays can grow during a query.
+static void publish_files(GPtrArray *files, void *data) {
+    Batch *batch = data;
+    if (!batch->ready) {
+        batch->ready = g_ptr_array_new();
+        g_mutex_init(&batch->lock);
+        g_cond_init(&batch->available);
     }
-    worker(&batch);
-    for (int i = 1; i < count; i++) {
-        g_thread_join(threads[i]);
+    if (batch->ready->len == files->len) {
+        return;
     }
-    g_mutex_clear(&batch.lock);
+    g_mutex_lock(&batch->lock);
+    for (unsigned i = batch->ready->len; i < files->len; i++) {
+        g_ptr_array_add(batch->ready, files->pdata[i]);
+    }
+    g_cond_broadcast(&batch->available);
+    g_mutex_unlock(&batch->lock);
+    if (!batch->count) {
+        unsigned n = workers();
+        for (unsigned i = 1; i < n; i++) {
+            batch->threads[batch->count++] = g_thread_new("gpp", worker, batch);
+        }
+    }
+}
+
+static void finish_search(Batch *batch, GPtrArray *files) {
+    publish_files(files, batch);
+    g_mutex_lock(&batch->lock);
+    batch->complete = true;
+    g_cond_broadcast(&batch->available);
+    g_mutex_unlock(&batch->lock);
+    worker(batch);
+    for (unsigned i = 0; i < batch->count; i++) {
+        g_thread_join(batch->threads[i]);
+    }
+    g_cond_clear(&batch->available);
+    g_mutex_clear(&batch->lock);
+    g_ptr_array_unref(batch->ready);
 }
 
 static int compare_files(gconstpointer a, gconstpointer b) {
@@ -315,16 +377,18 @@ int search(void) {
         bool dir = g_file_test(path, G_FILE_TEST_IS_DIR);
         g_autoptr(GPtrArray) files = NULL;
         if (dir) {
-            files = candidates(path, s.matcher.literals);
+            Batch batch = {.result = &s};
+            bool parallel = opt.cmd == SEARCH && !opt.files && !opt.quiet &&
+                            (!opt.sort || eq(opt.sort, "none"));
+            files = candidates(path, s.matcher.literals, parallel ? publish_files : NULL, &batch);
             if (opt.stats) {
                 fprintf(stderr, "plan %.2f ms\n", (g_get_monotonic_time() - start) / 1000.);
             }
             if (!opt.dry) {
                 start_daemon();
             }
-            if (files->len >= 64 && opt.cmd == SEARCH && !opt.files && !opt.quiet &&
-                (!opt.sort || eq(opt.sort, "none"))) {
-                parallel_search(&s, files);
+            if (parallel && files->len >= 64) {
+                finish_search(&batch, files);
                 continue;
             }
             if (opt.sort || opt.cmd == REPLACE) {

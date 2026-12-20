@@ -29,6 +29,100 @@ static void compare(const char *pattern, GRand *random, bool word) {
     rx_free(rx);
 }
 
+// Compare batches with the ordered VM on the same buffer, then change
+// its contents in place to check that no worker retains a previous hit.
+static void check_batches(void) {
+    enum { N = 8193 };
+
+    g_autofree RxLine *lines = g_new(RxLine, N);
+    g_autofree unsigned *hits = g_new(unsigned, N);
+    g_autofree char *storage = g_malloc(N * 96);
+    static const char *patterns[] = {"abc|πΩx|foo",
+                                     "ab",
+                                     "(?i)bar|abc|xyz",
+                                     "[a-z]{5,10}",
+                                     "(?:[a-z]|[a-z][0-9]){2,6}\\b",
+                                     "(?:[a-z][0-9]?){4,8}",
+                                     "(?i)\\bk[a-z]{1,24}s\\b",
+                                     "^.{0,63}$",
+                                     "^..{0,70}.$",
+                                     "\\{[^{}]{0,80}\\}",
+                                     "\\b\\w{4,}\\b",
+                                     "\\S+\\s+\\S+\\s+\\S+",
+                                     "[ab]+[0-9]+[ab]+",
+                                     "\\b\\p{L}+\\s+\\p{L}+\\b",
+                                     "\\p{L}{6,12}\\b",
+                                     "^[^,]{1,256},[^,]+,",
+                                     "\\b(?:\\w+\\s+){2,3}\\w+\\b",
+                                     "\\w+@",
+                                     "^$",
+                                     "(abc)\\1",
+                                     "k(?=s)"};
+    static const char *values[] = {
+        "",
+        "abc",
+        "πΩx",
+        "bAr",
+        "Kings",
+        "123,word,field",
+        "aaaaaaaaaaaaaaa abc def",
+        "bbbbbbb_ _abcdef 1234abc abc1234",
+        "1234567890 1234567890 1234567890 1234567890 1234567890 deep blue",
+        "1234567890 1234567890 1234567890 1234567890 1234567890 abc defg_",
+        "ks",
+        "a1b2c3d4",
+        "abab",
+        "a abc d",
+        "é",
+        "abcabc",
+        "@",
+        "hi@",
+        "foo",
+        "xyz"};
+    static const char *wide[] = {
+        "é",    "π",   "語", "😀", "\xc0\x80", "\xe0\x80\x80", "\xed\xa0\x80", "\xf4\x90\x80\x80",
+        "\x80", "\xf0"};
+    for (unsigned i = 0; i < G_N_ELEMENTS(patterns); i++) {
+        Rx *rx = rx_compile(patterns[i], false, false, false);
+        g_assert_nonnull(rx);
+        RxScratch *s = rx_worker(rx);
+        for (unsigned pass = 0; pass < 3; pass++) {
+            char *p = storage;
+            unsigned count = pass == 0 ? N : pass == 1 ? 4096 : 513;
+            for (unsigned j = 0; j < count; j++) {
+                char *start = p;
+                if (j % 5) {
+                    const char *value = values[(j / 5 + pass) % G_N_ELEMENTS(values)];
+                    memcpy(p, value, strlen(value));
+                    p += strlen(value);
+                } else {
+                    *p++ = '{';
+                    unsigned pad = (j + pass) % 68;
+                    memset(p, 'a', pad);
+                    p += pad;
+                    const char *value = wide[(j / 5 + pass) % G_N_ELEMENTS(wide)];
+                    memcpy(p, value, strlen(value));
+                    p += strlen(value);
+                    *p++ = '}';
+                }
+                lines[j] = (RxLine){start, (size_t)(p - start)};
+                *p++ = '\n';
+            }
+            unsigned got = rx_select(s, lines, count, hits), expected = 0;
+            for (unsigned j = 0; j < count; j++) {
+                if (rx_find(s, lines[j].data, lines[j].len, 0)) {
+                    g_assert_cmpuint(expected, <, got);
+                    g_assert_cmpuint(hits[expected], ==, j + 1);
+                    expected++;
+                }
+            }
+            g_assert_cmpuint(got, ==, expected);
+        }
+        rx_release(s);
+        rx_free(rx);
+    }
+}
+
 static void check_extended(void) {
     static const struct {
         const char *pattern, *text;
@@ -65,6 +159,7 @@ static void check_extended(void) {
 
 int main(int argc, char **argv) {
     check_extended();
+    check_batches();
     GRand *random = g_rand_new_with_seed(104729);
     for (int i = 1; i < argc; i++) {
         g_autofree char *patterns = NULL;

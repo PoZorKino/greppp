@@ -57,6 +57,7 @@ typedef enum {
     SAVE,
     ASSERT,
     RUN,
+    WORD_RUN,
     BACKREF,
     AHEAD,
     NOT_AHEAD,
@@ -87,7 +88,29 @@ typedef struct {
     bool whole;
 } Tokens;
 
+// Each bit represents one alternative. Keeping the branch identities
+// across three byte positions rejects combinations from different arms.
 typedef struct {
+    uint8_t first_high[16], low[3][16];
+    bool enabled;
+} Prefixes;
+
+typedef struct {
+    unsigned char open, close, escape;
+    unsigned min, max;
+    bool leading_pair;
+} Delimiters;
+
+typedef struct {
+    unsigned min;
+    bool pair;
+    uint8_t low[3][16], high[3][16];
+} WordRuns;
+
+typedef struct {
+    Delimiters field;
+    WordRuns words;
+    Prefixes prefixes;
     Tokens tokens;
     ByteSet a, b, previous;
     unsigned backward, forward;
@@ -95,10 +118,17 @@ typedef struct {
     unsigned stride;
     const CharSet *head, *tail;
     bool span;
+    unsigned units;
+    bool end_word;
     unsigned span_min, span_max;
 } Probe;
 
+typedef bool (*LineTest)(RxScratch *, const char *, size_t);
+unsigned rx_collect(RxScratch *s, const RxLine *lines, unsigned first, unsigned end, unsigned *out);
+void rx_dispatch(Rx *rx);
+
 struct Rx {
+    LineTest test;
     GArray *program;
     GHashTable *names;
     GPtrArray *sets;
@@ -130,6 +160,9 @@ typedef struct {
 
 typedef struct Cache Cache;
 
+typedef struct RxBatch RxBatch;
+void rx_batch_free(RxBatch *batch);
+
 struct RxScratch {
     const Rx *rx;
     const Inst *code;
@@ -138,6 +171,7 @@ struct RxScratch {
     List lists[2];
     size_t *result;
     Cache *cache;
+    RxBatch *batch;
 };
 
 bool rx_fallback(RxScratch *s, const char *text, size_t len);

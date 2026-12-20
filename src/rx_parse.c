@@ -592,6 +592,18 @@ static bool exclusive_follow(Parser *p, CharSet *set, unsigned next, unsigned bu
            (i->op == CHARACTER || i->arg || exclusive_follow(p, set, i->next, budget - 1));
 }
 
+static bool before_last_word_char(Parser *p, Node *n, unsigned next) {
+    if (!n->body->set->word_only || !next) {
+        return false;
+    }
+    const Inst *i = &g_array_index(p->rx->program, Inst, next);
+    if (i->op != CHARACTER || !i->set->word_only) {
+        return false;
+    }
+    const Inst *after = &g_array_index(p->rx->program, Inst, i->next);
+    return after->op == ASSERT && after->arg == BOUNDARY;
+}
+
 static bool deterministic(Parser *p, Node *n, unsigned next) {
     if (n->min == n->max) {
         return true;
@@ -700,8 +712,10 @@ static unsigned lower(Parser *p, Node *n, unsigned next) {
         return first;
     }
     case REPEAT: {
-        if (p->probing && n->body->kind == ATOM && deterministic(p, n, next)) {
-            unsigned pc = emit(p, RUN, next, n->min, n->body->set);
+        bool atom = p->probing && n->body->kind == ATOM;
+        bool word_tail = atom && before_last_word_char(p, n, next);
+        if (atom && (word_tail || deterministic(p, n, next))) {
+            unsigned pc = emit(p, word_tail ? WORD_RUN : RUN, next, n->min, n->body->set);
             if (!p->error) {
                 g_array_index(p->rx->program, Inst, pc).limit = next ? n->max : n->min;
             }
@@ -857,15 +871,22 @@ static void prepare_sets(Rx *rx) {
     each (i, rx->sets) {
         CharSet *s = g_ptr_array_index(rx->sets, i);
         rx_check_word(s);
-        if (s->ranges->len >= 64 && pages < 8) {
+        if (s->ranges->len >= 8 && pages < 8 && interval(s->ranges, s->ranges->len - 1).hi >= 128) {
             s->bmp = g_new0(uint64_t, 1024);
             pages++;
         }
         for (unsigned j = 0; j < s->ranges->len; j++) {
             Range r = interval(s->ranges, j);
-            if (s->bmp) {
-                for (unsigned c = r.lo; c <= r.hi && c < 65536; c++) {
-                    s->bmp[c >> 6] |= UINT64_C(1) << (c & 63);
+            if (s->bmp && r.lo < 65536) {
+                unsigned first = r.lo / 64, last = MIN(r.hi, 65535u) / 64;
+                uint64_t left = UINT64_MAX << (r.lo % 64);
+                uint64_t right = UINT64_MAX >> (63 - MIN(r.hi, 65535u) % 64);
+                if (first == last) {
+                    s->bmp[first] |= left & right;
+                } else {
+                    s->bmp[first] |= left;
+                    memset(s->bmp + first + 1, 255, (last - first - 1) * sizeof(uint64_t));
+                    s->bmp[last] |= right;
                 }
             }
             unsigned lo = lead(r.lo, rx->bytes), hi = lead(r.hi, rx->bytes);
@@ -934,7 +955,10 @@ static unsigned frequency(const ByteSet *set) {
         } else if (c == ' ') {
             score += 100;
         } else if (g_ascii_islower(c)) {
-            score += 25;
+            score += strchr("jqxz", c)     ? 2
+                     : strchr("kwvyfb", c) ? 10
+                     : strchr("etaoin", c) ? 35
+                                           : 20;
         } else if (g_ascii_isdigit(c)) {
             score += 14;
         } else if (g_ascii_isupper(c)) {
@@ -952,6 +976,67 @@ static bool repeat_atom(Node *n) {
 
 static Node *part(Node *n, unsigned i) {
     return strip(g_ptr_array_index(n->children, i));
+}
+
+static bool same_ranges(const CharSet *a, const CharSet *b) {
+    return a->ranges->len && a->ranges->len == b->ranges->len &&
+           !memcmp(a->ranges->data, b->ranges->data, a->ranges->len * sizeof(Range));
+}
+
+static bool encode_prefix(Prefixes *out, Node *branch, unsigned index, unsigned offset,
+                          unsigned bit, bool bytes) {
+    if (offset >= 3) {
+        return true;
+    }
+    if (branch->kind != SEQUENCE || index >= branch->children->len) {
+        return false;
+    }
+    Node *n = part(branch, index);
+    if (n->kind != ATOM) {
+        return false;
+    }
+    unsigned widths = 0, total = 0;
+    const GArray *ranges = n->set->ranges;
+    for (unsigned j = 0; j < ranges->len; j++) {
+        Range r = interval(ranges, j);
+        total += r.hi - r.lo + 1;
+        if (total > 8 || (bytes && r.hi > 255)) {
+            return false;
+        }
+        for (unsigned c = r.lo; c <= r.hi; c++) {
+            char buf[6] = {(char)c};
+            unsigned width = bytes ? 1 : g_unichar_to_utf8(c, buf);
+            widths |= 1u << width;
+            if (!offset) {
+                out->first_high[(unsigned char)buf[0] >> 4] |= bit;
+            }
+            for (unsigned k = 0; k < width && offset + k < 3; k++) {
+                out->low[offset + k][buf[k] & 15] |= bit;
+            }
+        }
+    }
+    // A folded character can have several encoded widths.
+    for (unsigned w = 1; w <= 4; w++) {
+        if ((widths & (1u << w)) &&
+            !encode_prefix(out, branch, index + 1, offset + w, bit, bytes)) {
+            return false;
+        }
+    }
+    return widths != 0;
+}
+
+static Prefixes alternatives_mask(Node *choice, bool bytes) {
+    Prefixes mask = {0};
+    if (choice->kind != CHOICE || choice->children->len > 8) {
+        return mask;
+    }
+    each (i, choice->children) {
+        if (!encode_prefix(&mask, part(choice, i), 0, 0, 1u << i, bytes)) {
+            return (Prefixes){0};
+        }
+    }
+    mask.enabled = true;
+    return mask;
 }
 
 static bool token_plan(Tokens *t, Node *n) {
@@ -983,12 +1068,27 @@ static bool token_plan(Tokens *t, Node *n) {
             !disjoint(left->set, middle->body->set) || !disjoint(right->set, middle->body->set)) {
             return false;
         }
-        if (left->set->ranges->len != right->set->ranges->len || !left->set->ranges->len ||
-            memcmp(left->set->ranges->data, right->set->ranges->data,
-                   left->set->ranges->len * sizeof(Range))) {
+        if (!same_ranges(left->set, right->set)) {
             return false;
         }
         *t = (Tokens){middle->body->set, left->set, middle->min, middle->max, 1, 0, true};
+        return true;
+    }
+    // A+ B+ A+ ... with disjoint classes needs only a count of runs
+    // separated by B. No capture boundaries are needed for a boolean test.
+    if (!boundary && count >= 3 && count % 2 && repeat_atom(start) && repeat_atom(part(n, 1))) {
+        CharSet *a = start->body->set, *b = part(n, 1)->body->set;
+        if (!disjoint(a, b)) {
+            return false;
+        }
+        for (unsigned i = 0; i < count; i++) {
+            Node *item = part(n, i);
+            if (!repeat_atom(item) || item->min != 1 || item->max != UINT_MAX ||
+                !same_ranges(item->body->set, i % 2 ? b : a)) {
+                return false;
+            }
+        }
+        *t = (Tokens){a, b, 1, UINT_MAX, 1, count / 2, false};
         return true;
     }
     if (count != offset * 2 + 2 && count != offset * 2 + 1) {
@@ -1036,6 +1136,18 @@ static void previous_mask(Probe *probe, Node *seq, unsigned pivot) {
             if (!n->min) {
                 continue;
             }
+        } else if (n->kind == REPEAT && n->body->kind == SEQUENCE && n->body->children->len) {
+            Node *suffix = part(n->body, n->body->children->len - 1);
+            if (repeat_atom(suffix)) {
+                suffix = suffix->body;
+            }
+            if (suffix->kind != ATOM) {
+                return;
+            }
+            prefix_set(suffix, &mask, NULL);
+            if (!n->min) {
+                continue;
+            }
         } else if (n->kind == ATOM) {
             prefix_set(n, &mask, NULL);
         } else if (n->kind == CHOICE && n->children->len == 2 && part(n, 0)->kind == LOOK &&
@@ -1050,7 +1162,8 @@ static void previous_mask(Probe *probe, Node *seq, unsigned pivot) {
                 mask.possible[c] = !rx_word(c);
             }
             // A non-ASCII pivot can also be a non-word character.
-            if (probe->a.last >= 128) {
+            Node *right = part(seq, pivot);
+            if (probe->a.last >= 128 && !(right->kind == ATOM && right->set->word_only)) {
                 return;
             }
         } else {
@@ -1061,6 +1174,224 @@ static void previous_mask(Probe *probe, Node *seq, unsigned pivot) {
         probe->previous = mask;
         return;
     }
+}
+
+// For a boolean unanchored search an optional prefix or suffix can be
+// skipped, and a repeated edge can always use its minimum length. Keep
+// the full program intact for spans, captures and fallback execution.
+static Node *trim_edges(Parser *p, Node *n) {
+    if (n->kind != SEQUENCE || n->children->len < 2) {
+        return n;
+    }
+    unsigned begin = 0, end = n->children->len;
+    while (begin < end && part(n, begin)->kind == REPEAT && !part(n, begin)->min) {
+        begin++;
+    }
+    while (begin < end && part(n, end - 1)->kind == REPEAT && !part(n, end - 1)->min) {
+        end--;
+    }
+    if (begin == end) {
+        return n;
+    }
+    Node *first = part(n, begin), *last = part(n, end - 1);
+    if (!begin && end == n->children->len && first->kind != REPEAT && last->kind != REPEAT) {
+        return n;
+    }
+    Node *seq = node(p, SEQUENCE);
+    for (unsigned i = begin; i < end; i++) {
+        Node *item = part(n, i);
+        if ((i == begin || i + 1 == end) && item->kind == REPEAT && item->min == 1) {
+            item = item->body;
+        }
+        g_ptr_array_add(seq->children, item);
+    }
+    return seq;
+}
+
+// A repetition of A with an optional disjoint B can be recognized
+// with one bit per possible end. For an unanchored boolean query the
+// last min units of any accepted run suffice, even with an end boundary.
+static bool unit_plan(Probe *probe, Node *n) {
+    bool boundary = false;
+    if (n->kind == SEQUENCE && n->children->len == 2 && part(n, 1)->kind == LOOK &&
+        part(n, 1)->look == BOUNDARY) {
+        n = part(n, 0);
+        boundary = true;
+    }
+    if (n->kind != REPEAT || !n->min || n->min > 8) {
+        return false;
+    }
+    Node *body = strip(n->body), *a, *b;
+    if (body->kind == CHOICE && body->children->len == 2) {
+        a = part(body, 0);
+        Node *pair = part(body, 1);
+        if (a->kind == SEQUENCE) {
+            Node *tmp = a;
+            a = pair;
+            pair = tmp;
+        }
+        if (a->kind != ATOM || pair->kind != SEQUENCE || pair->children->len != 2) {
+            return false;
+        }
+        Node *prefix = part(pair, 0);
+        if (prefix->kind != ATOM || memcmp(a->set->possible, prefix->set->possible, 256)) {
+            return false;
+        }
+        b = part(pair, 1);
+    } else if (body->kind == SEQUENCE && body->children->len == 2) {
+        a = part(body, 0);
+        Node *opt = part(body, 1);
+        if (opt->kind != REPEAT || opt->min || opt->max != 1) {
+            return false;
+        }
+        b = strip(opt->body);
+    } else {
+        return false;
+    }
+    if (a->kind != ATOM || b->kind != ATOM || !disjoint(a->set, b->set)) {
+        return false;
+    }
+    if (boundary && (!a->set->word_only || !b->set->word_only)) {
+        return false;
+    }
+    ByteSet first = {0}, second = {0};
+    prefix_set(a, &first, NULL);
+    prefix_set(b, &second, NULL);
+    rx_mask(&first);
+    rx_mask(&second);
+    if (first.last >= 128 || second.last >= 128 || first.merged || second.merged) {
+        return false;
+    }
+    probe->a = first;
+    probe->b = second;
+    probe->units = n->min;
+    probe->end_word = boundary;
+    return true;
+}
+
+static unsigned char single(Node *n) {
+    if (n->kind != ATOM || n->set->ranges->len != 1) {
+        return 0;
+    }
+    Range r = interval(n->set->ranges, 0);
+    return r.lo == r.hi && r.lo < 128 ? r.lo : 0;
+}
+
+// Two leading fields with the same delimiter. Their ends are fixed by
+// the first two occurrences, so a failed length check cannot backtrack.
+static Delimiters leading_fields(Node *n) {
+    Node *anchor = part(n, 0), *first = part(n, 1), *second = part(n, 3);
+    unsigned char sep = single(part(n, 2));
+    if (anchor->kind != LOOK || (anchor->look != START && anchor->look != BOL) || !sep ||
+        single(part(n, 4)) != sep || !repeat_atom(first) || !repeat_atom(second) ||
+        second->min != 1 || second->max != UINT_MAX) {
+        return (Delimiters){0};
+    }
+    GArray *ranges = first->body->set->ranges;
+    if (ranges->len != 2 || interval(ranges, 0).lo != 0 || interval(ranges, 0).hi + 1 != sep ||
+        interval(ranges, 1).lo != sep + 1u || interval(ranges, 1).hi != RX_MAX ||
+        !same_ranges(first->body->set, second->body->set)) {
+        return (Delimiters){0};
+    }
+    return (Delimiters){
+        .open = sep, .close = sep, .min = first->min, .max = first->max, .leading_pair = true};
+}
+
+// A simple field has a mandatory opener and closer. An escape or a
+// nested opener transfers control to the general matcher.
+static Delimiters field_plan(Node *n) {
+    Delimiters f = {0};
+    if (n->kind == SEQUENCE && n->children->len == 5) {
+        return leading_fields(n);
+    }
+    if (n->kind != SEQUENCE || n->children->len != 3) {
+        return f;
+    }
+    Node *body = part(n, 1);
+    if (body->kind != REPEAT) {
+        return f;
+    }
+    Node *inside = strip(body->body);
+    unsigned char open = single(part(n, 0)), close = single(part(n, 2));
+    if (!open || !close) {
+        return f;
+    }
+    if (inside->kind == CHOICE && inside->children->len == 2) {
+        Node *seq = part(inside, 1);
+        inside = part(inside, 0);
+        if (seq->kind != SEQUENCE || seq->children->len != 2) {
+            return f;
+        }
+        f.escape = single(part(seq, 0));
+        if (!f.escape || f.escape == close) {
+            return (Delimiters){0};
+        }
+    }
+    if (inside->kind != ATOM || ascii_in(inside->set, close)) {
+        return (Delimiters){0};
+    }
+    for (unsigned c = 0; c < 128; c++) {
+        if (c != close && c != open && (!f.escape || c != f.escape) && !ascii_in(inside->set, c)) {
+            return (Delimiters){0};
+        }
+    }
+    GArray *ranges = inside->set->ranges;
+    if (!ranges->len) {
+        return (Delimiters){0};
+    }
+    Range last = interval(ranges, ranges->len - 1);
+    if (last.lo > 128 || last.hi != RX_MAX) {
+        return (Delimiters){0};
+    }
+    f.open = open;
+    f.close = close;
+    f.min = body->min;
+    f.max = body->max;
+    return f;
+}
+
+// For short ASCII lines, classify all word characters, members of a
+// narrower class, and optional separators together. Retain the normal
+// probe for Unicode lines and for longer inputs.
+static void word_runs(WordRuns *plan, Node *n) {
+    unsigned count = n->children->len;
+    if (count != 2 && count != 5) {
+        return;
+    }
+    Node *term = part(n, count - 2), *end = part(n, count - 1);
+    if (end->kind != LOOK || end->look != BOUNDARY || !repeat_atom(term) ||
+        !term->body->set->word_only || term->min > 16) {
+        return;
+    }
+    const CharSet *letters = term->body->set, *separator = NULL;
+    if (count == 5) {
+        Node *start = part(n, 0), *first = part(n, 1), *sep = part(n, 2);
+        if (start->kind != LOOK || start->look != BOUNDARY || !repeat_atom(first) ||
+            !repeat_atom(sep) || first->min != 1 || sep->min != 1 || term->min != 1 ||
+            first->max != UINT_MAX || sep->max != UINT_MAX || term->max != UINT_MAX ||
+            !same_ranges(first->body->set, letters)) {
+            return;
+        }
+        separator = sep->body->set;
+    }
+    ByteSet classes[3] = {0};
+    for (unsigned c = 0; c < 128; c++) {
+        classes[0].possible[c] = rx_word(c);
+        classes[1].possible[c] = ascii_in(letters, c);
+        if (separator && ascii_in(separator, c)) {
+            if (rx_word(c)) {
+                return;
+            }
+            classes[2].possible[c] = true;
+        }
+    }
+    for (unsigned i = 0; i < (separator ? 3u : 2u); i++) {
+        rx_mask(&classes[i]);
+        memcpy(plan->low[i], classes[i].low, 16);
+        memcpy(plan->high[i], classes[i].high, 16);
+    }
+    plan->min = term->min;
+    plan->pair = separator != NULL;
 }
 
 static void plan_probe(Parser *p, Node *n, bool word) {
@@ -1074,6 +1405,12 @@ static void plan_probe(Parser *p, Node *n, bool word) {
         return;
     }
     p->probing = true;
+    if (!word) {
+        probe->field = field_plan(n);
+    }
+    if (!word && unit_plan(probe, n)) {
+        return;
+    }
     if (!word && token_plan(&probe->tokens, n)) {
         probe->enabled = true;
         memcpy(probe->a.possible, probe->tokens.token->possible, 128);
@@ -1083,6 +1420,11 @@ static void plan_probe(Parser *p, Node *n, bool word) {
             rx_mask(&probe->b);
         }
         return;
+    }
+    if (!word && seq) {
+        word_runs(&probe->words, n);
+        n = trim_edges(p, n);
+        count = n->children->len;
     }
     Node *first = seq ? g_ptr_array_index(n->children, 0) : n;
     Node *last = seq ? g_ptr_array_index(n->children, count - 1) : n;
@@ -1146,17 +1488,28 @@ static void plan_probe(Parser *p, Node *n, bool word) {
         Node *term = strip(child);
         // Dense repeated branches share most of their work. Leave these
         // to the lazy DFA unless another term is more selective.
-        if (term->kind == REPEAT && term->body->kind == CHOICE && score >= 500) {
+        if (term->kind == REPEAT && term->body->kind == CHOICE && score >= 350) {
             continue;
         }
         unsigned second = frequency(&b);
-        bool pair = second && second < 512;
+        bool pair =
+            second && (second < 512 || (term->kind == ATOM && score >= 100 && second < 1800));
         if (pair) {
             score = score * (second + 8);
         } else {
             score *= 1024;
         }
-        if (score < best) {
+        Prefixes mask = alternatives_mask(term, rx->bytes);
+        if (mask.enabled) {
+            // Equal leading bytes are cheaper to test with two comparisons.
+            if (score < 800 && pair) {
+                mask.enabled = false;
+            } else {
+                score = MIN(score, 300u);
+            }
+        }
+        if (score < best || (score == best && mask.enabled && probe->prefixes.enabled)) {
+            probe->prefixes = mask;
             best = score;
             pivot = i;
             probe->a = a;
@@ -1173,7 +1526,11 @@ static void plan_probe(Parser *p, Node *n, bool word) {
     rx_mask(&probe->a);
     if (probe->pair) {
         rx_mask(&probe->b);
-    } else if (pivot) {
+        if (probe->a.count == 1 && probe->b.count == 1) {
+            probe->prefixes.enabled = false;
+        }
+    }
+    if (pivot) {
         previous_mask(probe, n, pivot);
     }
     probe->enabled = true;
@@ -1250,6 +1607,7 @@ Rx *rx_compile(const char *pattern, bool fold, bool bytes, bool word) {
                 plan_probe(&parser, tree, word);
             }
             if (!parser.error) {
+                rx_dispatch(rx);
                 return rx;
             }
         }

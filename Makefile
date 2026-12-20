@@ -16,7 +16,7 @@ LDLIBS += -pthread
 BIN = target/release/gpp
 OBJ = $(patsubst src/%.c,target/c/%.o,$(wildcard src/*.c))
 
-RX_OBJ = target/c/rx_parse.o target/c/rx_class.o target/c/rx_exec.o target/c/rx_probe.o
+RX_OBJ = target/c/rx_batch.o target/c/rx_parse.o target/c/rx_class.o target/c/rx_exec.o target/c/rx_probe.o
 
 all: $(BIN)
 

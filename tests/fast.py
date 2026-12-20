@@ -7,9 +7,10 @@ import tempfile
 binary = Path(os.environ.get("GPP", "target/release/gpp")).resolve()
 
 
-def run(*args, threads=4):
+def run(*args, threads=4, status=0):
     result = subprocess.run([binary, *args], cwd=tree, env=dict(env, GPP_THREADS=str(threads)),
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True)
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    assert result.returncode == status, (args, result.returncode)
     return result.stdout
 
 
@@ -46,6 +47,17 @@ with tempfile.TemporaryDirectory() as tmp:
     run("index", "--full")
     assert run("-l", "-F", "rare_key 'space here'", ".") == b"source196\n"
 
+    # The new segment and the base segment each supply enough candidates
+    # to start workers. A path shadowed by an update must only appear once.
+    for path in files[10:90]:
+        path.write_text("abcde first abcd\nabcd abcde\nabcde café abcd\n")
+    run("index")
+    for pattern in ("abc.*abcd", "abcde.*abcd"):
+        expected = sorted(run("-n", pattern, *(p for p in files if p.exists()),
+                              threads=1).splitlines())
+        for threads in (1, 4):
+            assert sorted(run("-n", pattern, ".", threads=threads).splitlines()) == expected
+
     directory = tree / "group"
     directory.mkdir()
     (directory / "Config.ini").write_text("hello")
@@ -58,6 +70,14 @@ with tempfile.TemporaryDirectory() as tmp:
     (tree / "config-two").write_text("new file")
     assert run("find", "--fresh", "-c", "config") == b"2\n"
     assert b"8  config-two\n" in run("du", "-b", "--apparent", "-d1")
+
+    # Multiple batches with a short tail and no trailing newline.
+    medium = tree / "medium"
+    medium.write_bytes(b"abc-99\nskip\n" * 30000 + b"xyz-88")
+    expected = b"".join(f"{2*i+1}:abc-99\n".encode() for i in range(30000)) + b"60001:xyz-88\n"
+    for threads in (1, 4):
+        assert run("-n", r"^\w+-\d+$", medium, threads=threads) == expected
+        assert run("-c", r"^\w+-\d+$", medium, threads=threads) == b"30001\n"
 
     # Vary line boundaries across the chunks and leave the final line unterminated.
     large = tree / "large"
@@ -73,6 +93,21 @@ with tempfile.TemporaryDirectory() as tmp:
     large.write_bytes(b"start" + b"x" * (5 << 20) + b" last\nnext\n")
     assert run("-n", "last|next", large).endswith(b" last\n2:next\n")
     assert run("-c", "last|next", large) == b"2\n"
+
+    # A newline exactly at the read boundary, followed by a line which
+    # extends past the next block's overlap. Ignore an incomplete binary tail.
+    width = 128 * 1024
+    first = b"hit" + b"x" * (width - 4) + b"\n"
+    second = b"hit" + b"y" * (width + 600) + b"\n"
+    tail = b"hit\x00end\nhit\n" + b"skip\n" * 900000
+    large.write_bytes(first + second + tail)
+    for threads in (1, 4):
+        assert run("-n", "hit", large, threads=threads) == b"1:" + first + b"2:" + second
+        assert run("-c", "hit", large, threads=threads) == b"4\n"
+        assert run("-a", "-n", "hit", large, threads=threads) == (
+            b"1:" + first + b"2:" + second + b"3:hit\x00end\n4:hit\n")
+    large.write_bytes(b"hit\n" + tail)
+    assert run("-n", "hit", large, status=1) == b""
 
     # Exercise shared eight-byte prefix and suffix checks, including a
     # shorter unrelated occurrence of the shared suffix at the start.

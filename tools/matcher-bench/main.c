@@ -3,19 +3,20 @@
 
 // Use the same matcher as the CLI. Check line numbers against rg outside
 // the timing loop, so subprocess startup is never part of the measurement.
-typedef struct {
-    const char *data;
-    size_t len;
-} Subject;
+static bool batch;
 
 static GArray *measure(Matcher *m, const GArray *subjects) {
     GArray *numbers = g_array_sized_new(false, false, sizeof(unsigned), subjects->len);
     unsigned *ids = (unsigned *)numbers->data;
     unsigned count = 0;
-    for (unsigned i = 0; i < subjects->len; i++) {
-        Subject line = g_array_index(subjects, Subject, i);
-        if (rx_test(m->scratch, line.data, line.len)) {
-            ids[count++] = i + 1;
+    if (batch) {
+        count = rx_select(m->scratch, (const RxLine *)subjects->data, subjects->len, ids);
+    } else {
+        for (unsigned i = 0; i < subjects->len; i++) {
+            RxLine line = g_array_index(subjects, RxLine, i);
+            if (rx_test(m->scratch, line.data, line.len)) {
+                ids[count++] = i + 1;
+            }
         }
     }
     g_array_set_size(numbers, count);
@@ -55,8 +56,13 @@ static int compare(const void *a, const void *b) {
 }
 
 int main(int argc, char **argv) {
+    if (argc > 1 && eq(argv[1], "--batch")) {
+        batch = true;
+        argc--;
+        argv++;
+    }
     if (argc < 2 || argc > 4) {
-        fail("usage: matcher-bench FILE [PATTERNS.txt] [odd number of runs]");
+        fail("usage: matcher-bench [--batch] FILE [PATTERNS.txt] [odd number of runs]");
     }
     int runs = argc == 4 ? atoi(argv[3]) : 7;
     if (runs < 1 || runs > 999 || runs % 2 == 0) {
@@ -73,10 +79,10 @@ int main(int argc, char **argv) {
         fail("cannot load patterns");
     }
     // Use the same pre-split lines as the original Rust harness.
-    g_autoptr(GArray) subjects = g_array_new(false, false, sizeof(Subject));
+    g_autoptr(GArray) subjects = g_array_new(false, false, sizeof(RxLine));
     for (size_t pos = 0; pos < len;) {
         const char *nl = memchr(data + pos, '\n', len - pos);
-        Subject line = {data + pos, (size_t)((nl ? nl : data + len) - (data + pos))};
+        RxLine line = {data + pos, (size_t)((nl ? nl : data + len) - (data + pos))};
         g_array_append_val(subjects, line);
         pos += line.len + 1;
     }
@@ -98,7 +104,8 @@ int main(int argc, char **argv) {
             int64_t start = g_get_monotonic_time();
             g_autoptr(GArray) hits = measure(&m, subjects);
             times[i] = g_get_monotonic_time() - start;
-            if (hits->len != expected->len) {
+            if (hits->len != expected->len ||
+                (hits->len && memcmp(hits->data, expected->data, hits->len * sizeof(unsigned)))) {
                 fail("inconsistent result");
             }
         }

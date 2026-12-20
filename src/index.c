@@ -550,7 +550,7 @@ static void collect(void *data, const char *path, const struct stat *st) {
     }
 }
 
-GPtrArray *candidates(const char *path, Literals literals) {
+GPtrArray *candidates(const char *path, Literals literals, PublishFiles publish, void *data) {
     GPtrArray *files = g_ptr_array_new_with_free_func(g_free);
     int64_t id = covering(path, false);
     if (!id) {
@@ -569,7 +569,7 @@ GPtrArray *candidates(const char *path, Literals literals) {
     }
 
     g_autoptr(GPtrArray) list = segments(id);
-    select_files(list, path, literals, files);
+    select_files(list, path, literals, files, publish, data);
     return files;
 }
 
