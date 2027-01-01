@@ -5,8 +5,7 @@ use std::path::Path;
 mod stream;
 pub use stream::stream;
 
-#[derive(Clone)]
-#[cfg_attr(test, derive(Default))]
+#[derive(Clone, Default)]
 pub struct Opts {
     pub text: bool,
     pub encoding: Option<&'static encoding_rs::Encoding>,
@@ -48,21 +47,25 @@ impl std::ops::Deref for Data {
     }
 }
 
-pub fn load(o: &Opts, path: &Path) -> Option<Data> {
+pub fn load(o: &Opts, path: &Path, hint: Option<u64>, scratch: &mut Vec<u8>) -> Option<Data> {
     let raw = if let Some(cmd) = &o.pre {
         Data::Owned(std::process::Command::new(cmd).arg(path).stdin(std::process::Stdio::null()).output().ok()?.stdout)
     } else {
         let f = std::fs::File::open(path).ok()?;
-        let len = f.metadata().ok()?.len() as usize;
+        let len = match hint {
+            Some(n) if n < 1 << 20 => n as usize,
+            _ => f.metadata().ok()?.len() as usize,
+        };
         if len >= 1 << 20 {
             let m = unsafe { memmap2::Mmap::map(&f).ok()? };
             #[cfg(unix)]
             let _ = m.advise(memmap2::Advice::Sequential);
             Data::Mapped(m)
         } else {
-            let mut v = Vec::with_capacity(len);
-            (&f).read_to_end(&mut v).ok()?;
-            Data::Owned(v)
+            scratch.clear();
+            scratch.reserve(len + 1);
+            (&f).take(u64::MAX).read_to_end(scratch).ok()?;
+            Data::Owned(std::mem::take(scratch))
         }
     };
     Some(transcode(o, raw))
@@ -274,10 +277,16 @@ fn visit_lines(
     count
 }
 
+pub fn matching_lines(re: &Regex, data: &[u8], mut emit: impl FnMut(usize, usize)) {
+    let mut scan = re.line_scan(data);
+    let first = scan.as_mut().and_then(|s| s.next_at(data, 0));
+    visit_lines(&Opts::default(), re, data, scan, first, |h| emit(h.start, h.end));
+}
+
 fn count_block(o: &Opts, re: &Regex, data: &[u8]) -> Option<u64> {
     if !o.text && memchr::memchr(0, data).is_some() { return None; }
     if o.max_count.is_none() {
-        if let Some((lines, _)) = re.boundary_counts(data, o.invert) {
+        if let Some((lines, _)) = re.fast_counts(data, o.invert) {
             return Some(lines);
         }
     }
@@ -860,7 +869,8 @@ pub fn count_output(o: &Opts, path: Option<&[u8]>, n: u64) -> (Vec<u8>, bool) {
         }
         out.push(b':');
     }
-    out.extend_from_slice(format!("{n}\n").as_bytes());
+    push_u64(&mut out, n);
+    out.push(b'\n');
     (out, n > 0)
 }
 
@@ -1193,6 +1203,11 @@ pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8
             return result;
         }
     }
+    if o.multiline && o.count && !o.invert && !o.quiet && !o.files_only && !o.json && o.max_count.is_none() {
+        if let Some(n) = re.multiline_count(&data[..binary_cut(o, data)], &mut false) {
+            return count_output(o, path, n);
+        }
+    }
     let mut scan = if o.multiline { None } else { re.line_scan(data) };
     let first = match &mut scan {
         Some(s) => match s.next_at(data, 0) {
@@ -1205,7 +1220,7 @@ pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8
     let d = &data[..binary_cut(o, data)];
     if count_only {
         if o.max_count.is_none() {
-            if let Some((lines, _)) = re.boundary_counts(d, o.invert) {
+            if let Some((lines, _)) = re.fast_counts(d, o.invert) {
                 return count_output(o, path, lines);
             }
         }

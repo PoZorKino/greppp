@@ -9,6 +9,8 @@ mod lazy;
 mod packed;
 mod scalar;
 #[cfg(target_arch = "x86_64")]
+mod range;
+#[cfg(target_arch = "x86_64")]
 mod sequence;
 mod pivot;
 mod reverse;
@@ -77,6 +79,7 @@ pub struct Regex {
     shared_prefix: Option<memchr::memmem::Finder<'static>>,
     folded: Option<Folded>,
     ascii_run: Option<AsciiRun>,
+    ascii_subset: Option<AsciiRun>,
     dfa: Option<dfa::Dfa>,
     edges: Option<LineEdges>,
     special: Option<Special>,
@@ -162,6 +165,20 @@ impl AsciiRun {
         Self::from_class(node, *min as usize)
     }
 
+    fn ascii_subset(n: &Node) -> Option<Self> {
+        let (node, len) = match n {
+            Node::Repeat { node, min: min @ 1.., .. } => (node.as_ref(), *min as usize),
+            Node::Class(_) => (n, 1),
+            _ => return None,
+        };
+        let Node::Class(r) = node else { return None };
+        let &(lo, hi) = r.first()?;
+        if hi >= 128 || (lo..=hi).contains(&10) || r.get(1)?.0 < 128 {
+            return None;
+        }
+        Some(Self { low: lo as u8, width: (hi - lo) as u8, len })
+    }
+
     fn from_class(node: &Node, len: usize) -> Option<Self> {
         let Node::Class(ranges) = node else { return None };
         let &[(lo, hi)] = ranges.as_slice() else { return None };
@@ -172,6 +189,14 @@ impl AsciiRun {
     }
 
     fn find(&self, hay: &[u8], mut start: usize) -> Option<usize> {
+        #[cfg(target_arch = "x86_64")]
+        if self.len <= 16 && hay.len().saturating_sub(start) >= 64 {
+            if is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512f") {
+                if let Some(at) = unsafe { self.avx512(hay, &mut start) } { return Some(at); }
+            } else if self.len <= 8 && is_x86_feature_detected!("avx2") {
+                if let Some(at) = unsafe { self.avx2(hay, &mut start) } { return Some(at); }
+            }
+        }
         if self.len == 1 {
             let bytes = hay.get(start..)?;
             #[cfg(target_arch = "x86_64")]
@@ -293,7 +318,50 @@ impl RangePair {
     }
 }
 
+struct AdjacentClass {
+    before: bool,
+    min: usize,
+    allowed: u128,
+}
+
+impl AdjacentClass {
+    fn compile(node: &Node, lit: &Literal) -> Option<Self> {
+        let Node::Concat(items) = node else { return None };
+        if lit.ci || lit.bytes.len() > 32 || lit.bytes.contains(&b'\n') { return None; }
+        let (before, edge, body) = match items.as_slice() {
+            [edge, body @ ..] if matches!(edge, Node::Class(_) | Node::Repeat { .. }) => (true, edge, body),
+            [body @ .., edge] => (false, edge, body),
+            _ => return None,
+        };
+        if body.is_empty() || !body.iter().all(|n| matches!(n, Node::Lit { ci: false, .. })) { return None; }
+        let (edge, min) = match edge {
+            Node::Repeat { node, min: min @ 1..=64, .. } => (node.as_ref(), *min as usize),
+            _ => (edge, 1),
+        };
+        let Node::Class(ranges) = edge else { return None };
+        if ranges.iter().any(|&(_, hi)| hi > 127) || class::contains(ranges, 10) { return None; }
+        let allowed = (0..128).fold(0, |bits, c| bits | ((class::contains(ranges, c) as u128) << c));
+        Some(Self { before, min, allowed })
+    }
+
+    fn find(&self, lit: &Literal, h: &[u8], from: usize) -> Option<usize> {
+        let finder = lit.finder.as_ref()?;
+        let mut at = if self.before { from.checked_add(self.min)? } else { from };
+        let end = if self.before { h.len() } else { h.len().checked_sub(self.min)? };
+        while let Some(i) = finder.find(h.get(at..end)?) {
+            at += i;
+            let start = if self.before { at - self.min } else { at + lit.bytes.len() };
+            if h[start..start + self.min].iter().all(|&b| b < 128 && self.allowed & (1 << b) != 0) {
+                return Some(at);
+            }
+            at += 1;
+        }
+        None
+    }
+}
+
 enum LineFilter {
+    Adjacent(AdjacentClass),
     Suffix(memchr::memmem::Finder<'static>),
     EndByte(u8),
     Pair(RangePair),
@@ -302,6 +370,9 @@ enum LineFilter {
 impl LineFilter {
     fn compile(node: &Node, lits: &[Literal]) -> Option<Self> {
         if lits.len() == 1 {
+            if let Some(test) = AdjacentClass::compile(node, &lits[0]) {
+                return Some(Self::Adjacent(test));
+            }
             if lits[0].bytes.len() != 1 { return None; }
             let Node::Concat(items) = node else { return None };
             return items.windows(2).enumerate().filter_map(|(index, pair)| {
@@ -510,7 +581,7 @@ unsafe fn folded_avx2(needle: &[u8], hay: &[u8], mut at: usize) -> Option<usize>
 }
 
 #[cfg(target_arch = "x86_64")]
-fn folded_find(needle: &[u8], hay: &[u8], mut at: usize) -> Option<usize> {
+pub(crate) fn folded_find(needle: &[u8], hay: &[u8], mut at: usize) -> Option<usize> {
     use std::arch::x86_64::*;
     let last = hay.len().checked_sub(needle.len())?;
     if at > last || needle.is_empty() { return None; }
@@ -545,12 +616,13 @@ fn folded_find(needle: &[u8], hay: &[u8], mut at: usize) -> Option<usize> {
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn folded_find(needle: &[u8], hay: &[u8], from: usize) -> Option<usize> {
+pub(crate) fn folded_find(needle: &[u8], hay: &[u8], from: usize) -> Option<usize> {
     find_lit(needle, true, hay, from)
 }
 
 pub struct LineScan<'r> {
     re: &'r Regex,
+    run: Option<&'r AsciiRun>,
     folded: Option<&'r [u8]>,
     next: [Option<usize>; MAX_LITERALS],
 }
@@ -559,7 +631,7 @@ const MAX_LITERALS: usize = 8;
 
 impl LineScan<'_> {
     pub fn next_at(&mut self, hay: &[u8], from: usize) -> Option<usize> {
-        if let Some(run) = &self.re.ascii_run {
+        if let Some(run) = self.run {
             return run.find(hay, from);
         }
         if let Some(bytes) = self.folded {
@@ -571,6 +643,7 @@ impl LineScan<'_> {
         }
         if let Some(filter) = &self.re.line_filter {
             let suffix = match filter {
+                LineFilter::Adjacent(test) => return test.find(&lits[0], hay, from),
                 LineFilter::Pair(pair) => {
                     let mut at = from;
                     loop {
@@ -612,7 +685,8 @@ impl LineScan<'_> {
     }
 
     pub fn matches_candidate(&self, line: &[u8]) -> bool {
-        self.folded.is_some() || self.re.exact_literal || self.re.ascii_run.is_some()
+        self.folded.is_some() || self.re.exact_literal || self.run.is_some()
+            || matches!(self.re.line_filter, Some(LineFilter::Adjacent(_)))
             || matches!(&self.re.line_filter, Some(LineFilter::Pair(p)) if p.exact())
             || self.re.is_match(line)
     }
@@ -836,7 +910,7 @@ impl Regex {
             packed::Packed::compile(&prog, if exact_literal { literal.as_deref() } else { None }, &node).map(Special::Packed)
                 .or_else(|| if literal.is_none() { required_pair(&node) } else { None })
         } else { None };
-        Ok(Regex { special, edges: LineEdges::compile(&node), precheck, min_bytes: min_bytes(&node), dfa, mode, prog, groups: parsed.groups, names: parsed.names, ast: user, literal, exact_literal, shared_prefix, line_filter, folded, ascii_run })
+        Ok(Regex { special, edges: LineEdges::compile(&node), precheck, min_bytes: min_bytes(&node), dfa, mode, prog, groups: parsed.groups, names: parsed.names, ast: user, literal, exact_literal, shared_prefix, line_filter, folded, ascii_run, ascii_subset: AsciiRun::ascii_subset(&node) })
     }
 
     pub fn group_index(&self, name: &str) -> Option<usize> {
@@ -848,6 +922,16 @@ impl Regex {
     }
 
     pub fn captures_at(&self, hay: &[u8], start: usize, caps: &mut [Option<usize>]) -> bool {
+        if let Some(Special::Delimited(d)) = &self.special {
+            if let Some(result) = d.span(hay, start, self.mode == SearchMode::Multiline) {
+                let Some((s, e)) = result else { return false };
+                if caps.len() >= 2 {
+                    caps[0] = Some(s);
+                    caps[1] = Some(e);
+                }
+                return true;
+            }
+        }
         if let Some(Special::Boundary(b)) = self.special {
             let Some(i) = b.find(hay, start) else { return false };
             caps.fill(None);
@@ -901,6 +985,9 @@ impl Regex {
     }
 
     fn is_match_inner(&self, hay: &[u8]) -> bool {
+        if let Some(LineFilter::Adjacent(test)) = &self.line_filter {
+            return test.find(&self.literal.as_ref().unwrap()[0], hay, 0).is_some();
+        }
         if let Some(edges) = &self.edges {
             if let Some(hit) = edges.check(hay) { return hit; }
         }
@@ -1038,6 +1125,87 @@ impl Regex {
         true
     }
 
+    fn single_class(&self) -> Option<(&exec::Inst, bool)> {
+        let runs = match &self.ast {
+            Node::Class(_) | Node::Any { .. } => false,
+            Node::Repeat { node, min: 1, max, greedy } if matches!(node.as_ref(), Node::Class(_) | Node::Any { .. }) => {
+                if *greedy && max.is_some_and(|n| n > 1) { return None; }
+                *greedy && max.is_none()
+            }
+            _ => return None,
+        };
+        match self.prog.insts.get(1)? {
+            inst @ (exec::Inst::Class { .. } | exec::Inst::Any { .. }) => Some((inst, runs)),
+            _ => None,
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn ascii_class_count<const LINES: bool>(&self, data: &[u8], previous: &mut bool) -> Option<u64> {
+        let (inst, runs) = self.single_class()?;
+        let ascii = match inst {
+            exec::Inst::Class { ascii, .. } => *ascii,
+            exec::Inst::Any { nl } => [if *nl { u64::MAX } else { !(1 << 10) }, u64::MAX],
+            _ => return None,
+        };
+        if data.len() < 256 || !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("popcnt")
+            || !data.is_ascii() { return None; }
+        Some(unsafe { range::count_class::<LINES>(ascii, data, runs, previous) })
+    }
+
+    pub fn multiline_count(&self, data: &[u8], previous: &mut bool) -> Option<u64> {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(n) = self.ascii_class_count::<false>(data, previous) { return Some(n); }
+        let (inst, runs) = self.single_class()?;
+        let mut n = 0;
+        let mut at = 0;
+        while at < data.len() {
+            if let Some(width) = inst.consume(data, at) {
+                if !runs || !*previous { n += 1; }
+                *previous = true;
+                at += width;
+            } else {
+                *previous = false;
+                at += 1;
+            }
+        }
+        Some(n)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn count_lines(&self, data: &[u8]) -> Option<u64> {
+        if data.len() < 256 || !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("popcnt") {
+            return None;
+        }
+        if self.exact_literal {
+            let [lit] = self.literal.as_deref()? else { return None };
+            if !(1..=12).contains(&lit.bytes.len()) || lit.ci || lit.bytes.contains(&b'\n') { return None; }
+            if lit.bytes.len() > 2 { lit.finder.as_ref()?.find(&data[..data.len().min(512)])?; }
+            return Some(unsafe { range::count_literal(data, &lit.bytes) });
+        }
+        if let Some(run) = self.ascii_run.as_ref().or_else(|| self.ascii_subset.as_ref().filter(|_| data.is_ascii())) {
+            if run.len <= 16 {
+                return Some(unsafe { run.count_avx2(data) });
+            }
+        }
+        if self.mode == SearchMode::Line {
+            return self.ascii_class_count::<true>(data, &mut false);
+        }
+        None
+    }
+
+    pub fn fast_counts(&self, data: &[u8], invert: bool) -> Option<(u64, u64)> {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(n) = self.count_lines(data) {
+            let n = if invert {
+                let lines = memchr::memchr_iter(b'\n', data).count() as u64 + u64::from(!data.ends_with(b"\n"));
+                lines - n
+            } else { n };
+            return Some((n, n));
+        }
+        self.boundary_counts(data, invert)
+    }
+
     pub fn boundary_counts(&self, data: &[u8], invert: bool) -> Option<(u64, u64)> {
         let Some(Special::Boundary(b)) = self.special else { return None };
         Some(b.counts(data, invert, self.mode == SearchMode::Anchored))
@@ -1045,8 +1213,10 @@ impl Regex {
 
     pub fn line_scan(&self, data: &[u8]) -> Option<LineScan<'_>> {
         let folded = self.folded.as_ref().and_then(|f| f.for_data(data));
-        (self.literal.is_some() || self.ascii_run.is_some() || folded.is_some()).then_some(LineScan {
+        let run = self.ascii_run.as_ref().or_else(|| self.ascii_subset.as_ref().filter(|_| data.is_ascii()));
+        (self.literal.is_some() || run.is_some() || folded.is_some()).then_some(LineScan {
             re: self,
+            run,
             folded,
             next: [None; MAX_LITERALS],
         })
@@ -1143,6 +1313,25 @@ pub fn find_lit(lit: &[u8], ci: bool, hay: &[u8], from: usize) -> Option<usize> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjacent_classes_match_the_vm() {
+        for pattern in [r"abc[0-9]{2}", r"[0-9]{2}abc", r"[a-z]+foo", r"0x[0-9a-fA-F]{8}",
+                        r"foo[xyz]", r"测试[0-9]", r"[A-Z]{2,4}é", r"aa[ab]{1,3}"] {
+            let re = Regex::new(pattern, Flags::default()).unwrap();
+            assert!(matches!(re.line_filter, Some(LineFilter::Adjacent(_))));
+            for hay in [
+                "abc12", "abc1", "abababc88", "12abc", "afoo", "foox", "0xF0A0bC23", "0xF0A0",
+                "测试5", "ABé", "Aé", "aaa", "aaaaa", "aabaa", "ab\nabc", "0x___0xabcdef12",
+            ] {
+                for from in 0..=hay.len() {
+                    let expected = re.find_at(hay.as_bytes(), from).is_some();
+                    let mut scan = re.line_scan(hay.as_bytes()).unwrap();
+                    assert_eq!(scan.next_at(hay.as_bytes(), from).is_some(), expected, "{pattern} {hay} {from}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn multiline_scope_follows_nested_patterns() {

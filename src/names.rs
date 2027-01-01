@@ -1,3 +1,4 @@
+mod packed;
 use crate::store::cache_dir;
 use anyhow::{bail, Context, Result};
 use ignore::{WalkBuilder, WalkState};
@@ -30,28 +31,68 @@ pub struct Entry {
     pub path: Vec<u8>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RelPath<'a> {
+    pub dir: &'a [u8],
+    pub name: &'a [u8],
+}
+
+impl<'a> RelPath<'a> {
+    pub fn split(full: &'a [u8]) -> Self {
+        let cut = memchr::memrchr(b'/', full).map_or(0, |at| at + 1);
+        Self { dir: &full[..cut], name: &full[cut..] }
+    }
+
+    pub fn copy_to(self, buf: &mut Vec<u8>) {
+        buf.clear();
+        buf.extend_from_slice(self.dir);
+        buf.extend_from_slice(self.name);
+    }
+
+    pub fn to_vec(self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(self.dir.len() + self.name.len());
+        self.copy_to(&mut buf);
+        buf
+    }
+
+    pub fn equals(self, other: &[u8]) -> bool {
+        self.dir.len() + self.name.len() == other.len() && other.starts_with(self.dir) && other.ends_with(self.name)
+    }
+}
+
+impl Ord for RelPath<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        if std::ptr::eq(self.dir, other.dir) { return self.name.cmp(other.name); }
+        let n = self.dir.len().min(other.dir.len());
+        self.dir[..n].cmp(&other.dir[..n]).then_with(|| {
+            if self.dir.len() > n {
+                self.dir[n..].cmp(other.name)
+            } else if other.dir.len() > n {
+                self.name.cmp(&other.dir[n..])
+            } else {
+                self.name.cmp(other.name)
+            }
+        })
+    }
+}
+
+impl PartialOrd for RelPath<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(other)) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EntryRef<'a> {
     pub kind: u8,
     pub ino: u64,
     pub size: u64,
     pub alloc: u64,
     pub mtime: i64,
-    pub path: &'a [u8],
-}
-
-impl EntryRef<'_> {
-    pub fn name(&self) -> &[u8] {
-        match memchr::memrchr(b'/', self.path) {
-            Some(i) => &self.path[i + 1..],
-            None => self.path,
-        }
-    }
+    pub path: RelPath<'a>,
 }
 
 impl Entry {
     fn as_ref(&self) -> EntryRef<'_> {
-        EntryRef { kind: self.kind, ino: self.ino, size: self.size, alloc: self.alloc, mtime: self.mtime, path: &self.path }
+        EntryRef { kind: self.kind, ino: self.ino, size: self.size, alloc: self.alloc, mtime: self.mtime, path: RelPath::split(&self.path) }
     }
 }
 
@@ -154,10 +195,12 @@ fn put_ref(out: &mut Vec<u8>, e: EntryRef) {
     out.extend_from_slice(&e.size.to_le_bytes());
     out.extend_from_slice(&e.alloc.to_le_bytes());
     out.extend_from_slice(&e.mtime.to_le_bytes());
-    out.extend_from_slice(&(e.path.len() as u16).to_le_bytes());
-    out.extend_from_slice(e.path);
+    out.extend_from_slice(&((e.path.dir.len() + e.path.name.len()) as u16).to_le_bytes());
+    out.extend_from_slice(e.path.dir);
+    out.extend_from_slice(e.path.name);
 }
 
+#[inline]
 fn get(b: &[u8], at: usize) -> Option<(EntryRef<'_>, usize)> {
     if at + FIXED > b.len() {
         return None;
@@ -172,7 +215,7 @@ fn get(b: &[u8], at: usize) -> Option<(EntryRef<'_>, usize)> {
         size: u64::from_le_bytes(b[at + 9..at + 17].try_into().unwrap()),
         alloc: u64::from_le_bytes(b[at + 17..at + 25].try_into().unwrap()),
         mtime: i64::from_le_bytes(b[at + 25..at + 33].try_into().unwrap()),
-        path: &b[at + FIXED..at + FIXED + len],
+        path: RelPath::split(&b[at + FIXED..at + FIXED + len]),
     };
     Some((e, at + FIXED + len))
 }
@@ -224,7 +267,94 @@ fn walk_with_threads(root: &Path, start: &Path, threads: usize) -> Vec<Entry> {
     out.into_inner().unwrap()
 }
 
-fn write_base<'a>(dir: &Path, gen: u64, count: usize, entries: impl Iterator<Item = EntryRef<'a>>) -> Result<()> {
+#[cfg(not(target_os = "linux"))]
+fn build_chunks(root: &Path, threads: usize) -> Vec<Vec<u8>> {
+    let chunks = Mutex::new(Vec::new());
+    struct Sink<'a>(Option<packed::Writer>, &'a Mutex<Vec<Vec<u8>>>);
+    impl Drop for Sink<'_> {
+        fn drop(&mut self) {
+            let parts = self.0.take().unwrap().finish();
+            self.1.lock().unwrap().extend(parts);
+        }
+    }
+    walker(root).threads(threads).build_parallel().run(|| {
+        let mut sink = Sink(Some(packed::Writer::default()), &chunks);
+        Box::new(move |e| {
+            let Ok(e) = e else { return WalkState::Continue };
+            if e.depth() != 0 {
+                if let Ok(m) = e.metadata() {
+                    let path = rel_bytes(root, e.path());
+                    sink.0.as_mut().unwrap().push(entry_from(path, &m).as_ref());
+                }
+            }
+            WalkState::Continue
+        })
+    });
+    chunks.into_inner().unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn build_chunks(root: &Path, threads: usize) -> Vec<Vec<u8>> {
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::Condvar;
+
+    let Ok(meta) = root.metadata() else { return Vec::new() };
+    let device = meta.dev();
+    let cache = cache_dir();
+    if root.starts_with(&cache) { return Vec::new(); }
+    let queue = Mutex::new((vec![root.to_owned()], 1usize));
+    let ready = Condvar::new();
+    let worker = || {
+        let mut writer = packed::Writer::default();
+        let mut children = Vec::new();
+        loop {
+            let dir = {
+                let mut state = queue.lock().unwrap();
+                while state.0.is_empty() && state.1 > 0 {
+                    state = ready.wait(state).unwrap();
+                }
+                let Some(dir) = state.0.pop() else { break };
+                dir
+            };
+            if let Ok(items) = std::fs::read_dir(&dir) {
+                let mut prefix = rel_bytes(root, &dir);
+                if !prefix.is_empty() { prefix.push(b'/'); }
+                let exclude = cache.parent() == Some(&dir);
+                for item in items.flatten() {
+                    let Ok(m) = item.metadata() else { continue };
+                    let leaf = item.file_name();
+                    if exclude && Some(leaf.as_os_str()) == cache.file_name() { continue; }
+                    if m.is_dir() && m.dev() == device {
+                        children.push(dir.join(&leaf));
+                    }
+                    let name = leaf.to_string_lossy();
+                    writer.push(EntryRef {
+                        kind: kind_of(&m), ino: ino_of(&m), size: m.len(),
+                        alloc: alloc_of(&m), mtime: mtime_of(&m),
+                        path: RelPath { dir: &prefix, name: name.as_bytes() },
+                    });
+                }
+            }
+            let mut state = queue.lock().unwrap();
+            state.1 += children.len();
+            state.1 -= 1;
+            if !children.is_empty() || state.1 == 0 {
+                state.0.append(&mut children);
+                ready.notify_all();
+            }
+        }
+        writer.finish()
+    };
+    if threads == 1 { return worker(); }
+    std::thread::scope(|s| {
+        let jobs: Vec<_> = (1..threads).map(|_| s.spawn(worker)).collect();
+        let mut chunks = worker();
+        for job in jobs { chunks.extend(job.join().unwrap()); }
+        chunks
+    })
+}
+
+fn write_legacy<'a>(dir: &Path, gen: u64, count: usize, entries: impl Iterator<Item = EntryRef<'a>>) -> Result<usize> {
     let nchunks = count.div_ceil(CHUNK);
     let mut header = Vec::with_capacity(HEADER + nchunks * 8);
     header.extend_from_slice(MAGIC);
@@ -247,7 +377,7 @@ fn write_base<'a>(dir: &Path, gen: u64, count: usize, entries: impl Iterator<Ite
     f.write_all(&buf)?;
     f.rewind()?;
     f.write_all(&header)?;
-    Ok(())
+    Ok(count)
 }
 
 fn publish_base(dir: &Path, gen: u64) -> Result<()> {
@@ -289,11 +419,15 @@ fn build_names(root: &Path, automatic: bool) -> Result<BuildReport> {
     }
     let gen = Names::open(root).map(|n| n.gen + 1).unwrap_or(1);
     let threads = if automatic { crate::scan::background_threads() } else { crate::scan::threads() };
-    let entries = walk_with_threads(root, root, threads);
-    write_base(&dir, gen, entries.len(), entries.iter().map(Entry::as_ref))?;
+    let entries = if crate::store::legacy_cache() {
+        let entries = walk_with_threads(root, root, threads);
+        write_legacy(&dir, gen, entries.len(), entries.iter().map(Entry::as_ref))?
+    } else {
+        packed::write(&dir, gen, build_chunks(root, threads))?
+    };
     publish_base(&dir, gen)?;
     std::fs::write(dir.join("root"), format!("{}\n", root.to_string_lossy()))?;
-    Ok(BuildReport { entries: entries.len(), secs: t.elapsed().as_secs_f64() })
+    Ok(BuildReport { entries, secs: t.elapsed().as_secs_f64() })
 }
 
 pub fn daemon_watching(root: &Path) -> bool {
@@ -315,8 +449,9 @@ pub struct Names {
     pub root: PathBuf,
     pub gen: u64,
     map: Mmap,
+    packed: bool,
     count: usize,
-    chunks: Vec<usize>,
+    chunks: Vec<(usize, usize)>,
     latest: HashMap<Vec<u8>, (u64, Option<Entry>)>,
     removed: HashMap<Vec<u8>, u64>,
     pub log_len: u64,
@@ -327,18 +462,38 @@ impl Names {
         let dir = names_dir(root);
         let f = File::open(dir.join("base")).with_context(|| format!("no names index for {}", root.display()))?;
         let map = unsafe { Mmap::map(&f)? };
-        if map.len() < HEADER || &map[..8] != MAGIC {
+        if map.len() < HEADER || (&map[..8] != MAGIC && &map[..8] != packed::MAGIC) {
             bail!("broken names index for {}", root.display());
         }
         let h = |i: usize| u64::from_le_bytes(map[8 + i * 8..16 + i * 8].try_into().unwrap());
-        let (gen, count, nchunks) = (h(0), h(1) as usize, h(2) as usize);
-        let chunks = (0..nchunks)
-            .map(|i| u64::from_le_bytes(map[HEADER + i * 8..HEADER + i * 8 + 8].try_into().unwrap()) as usize)
-            .collect();
+        let (gen, count, nchunks) = (h(0), usize::try_from(h(1))?, usize::try_from(h(2))?);
+        let packed = &map[..8] == packed::MAGIC;
+        if nchunks > (map.len() - HEADER) / 8 || (!packed && nchunks != count.div_ceil(CHUNK)) {
+            bail!("invalid filename index header");
+        }
+        let mut chunks = Vec::with_capacity(nchunks);
+        let mut total = 0usize;
+        let mut minimum = HEADER + nchunks * 8;
+        for i in 0..nchunks {
+            let field = h(i + 3);
+            let (at, n) = if packed {
+                (usize::try_from(field & packed::OFFSET_MASK)?, (field >> 48) as usize)
+            } else {
+                (usize::try_from(field)?, CHUNK.min(count - i * CHUNK))
+            };
+            if at < minimum || n == 0 || n > CHUNK || map.len().saturating_sub(at) < n * 8 {
+                bail!("invalid filename index offsets");
+            }
+            minimum = at + n * 8;
+            total += n;
+            chunks.push((at, n));
+        }
+        if total != count { bail!("invalid filename count"); }
         let mut n = Names {
             root: root.to_path_buf(),
             gen,
             map,
+            packed,
             count,
             chunks,
             latest: HashMap::new(),
@@ -397,25 +552,41 @@ impl Names {
         self.count + self.latest.len()
     }
 
-    fn fold<'a, T: Default + Send>(&'a self, f: impl Fn(&mut T, EntryRef<'a>) + Sync) -> Vec<T> {
-        let chunk = |ci: usize| {
+    fn fold<'a, T: Default + Send>(&'a self, f: impl Fn(&mut T, EntryRef<'a>) + Sync) -> Result<Vec<T>> {
+        let has_log = !self.latest.is_empty();
+        let chunk = |ci: usize| -> Result<T> {
             let mut local = T::default();
-            let mut at = self.chunks[ci];
-            let left = (self.count - ci * CHUNK).min(CHUNK);
-            for _ in 0..left {
-                let Some((e, next)) = get(&self.map, at) else { break };
-                at = next;
-                if self.latest.contains_key(e.path) || self.hidden_by_removal(e.path, 0) {
-                    continue;
+            let (mut at, count) = self.chunks[ci];
+            let end = self.chunks.get(ci + 1).map_or(self.map.len(), |chunk| chunk.0);
+            let data = &self.map[..end];
+            let mut scratch = Vec::new();
+            let mut visit = |e: EntryRef<'a>| {
+                if has_log {
+                    e.path.copy_to(&mut scratch);
+                    if self.latest.contains_key(&scratch) || self.hidden_by_removal(&scratch, 0) { return; }
                 }
                 f(&mut local, e);
+            };
+            if self.packed {
+                let mut dir = &[][..];
+                for _ in 0..count {
+                    let e = packed::next(data, &mut at, &mut dir).context("broken packed filename entry")?;
+                    visit(e);
+                }
+            } else {
+                for _ in 0..count {
+                    let (e, next) = get(data, at).context("broken filename entry")?;
+                    at = next;
+                    visit(e);
+                }
             }
-            local
+            if at != end { bail!("invalid filename chunk length"); }
+            Ok(local)
         };
         let mut parts: Vec<T> = match self.chunks.len() {
             0 => vec![T::default()],
-            1 => vec![chunk(0)],
-            n => (0..n).into_par_iter().map(chunk).collect(),
+            1 => vec![chunk(0)?],
+            n => (0..n).into_par_iter().map(chunk).collect::<Result<_>>()?,
         };
         for (seq, e) in self.latest.values() {
             if let Some(e) = e {
@@ -424,18 +595,29 @@ impl Names {
                 }
             }
         }
-        parts
+        Ok(parts)
     }
 
-    pub fn compact(self) -> Result<usize> {
+    pub fn repack(self, compact: bool) -> Result<usize> {
         let dir = names_dir(&self.root);
         let lock = File::options().read(true).write(true).create(true).truncate(false).open(dir.join("write.lock"))?;
         lock.lock()?;
-        let parts = self.fold::<Vec<EntryRef>>(|out, e| out.push(e));
+        if current(&self.root) != Some((self.gen, self.log_len)) {
+            bail!("filename cache changed during compaction");
+        }
+        let modified = std::fs::metadata(dir.join("base"))?.modified()?;
         let next_gen = self.gen + 1;
-        let count = parts.iter().map(Vec::len).sum();
-        write_base(&dir, next_gen, count, parts.into_iter().flatten())?;
+        let count = if !compact {
+            let parts = self.fold::<Vec<EntryRef>>(|out, e| out.push(e))?;
+            let count = parts.iter().map(Vec::len).sum();
+            write_legacy(&dir, next_gen, count, parts.into_iter().flatten())?
+        } else {
+            let writers = self.fold::<packed::Writer>(|out, e| out.push(e))?;
+            let chunks = writers.into_iter().flat_map(packed::Writer::finish).collect();
+            packed::write(&dir, next_gen, chunks)?
+        };
         drop(self);
+        File::options().write(true).open(dir.join("base.tmp"))?.set_modified(modified)?;
         publish_base(&dir, next_gen)?;
         Ok(count)
     }
@@ -522,7 +704,7 @@ impl Logger {
         if len > 64 << 20 || len as usize > (self.base_count.max(10_000) * 40) {
             self.file = None;
             let names = Names::open(&self.root)?;
-            self.base_count = names.compact()?;
+            self.base_count = names.repack(!crate::store::legacy_cache())?;
             self.file = Some(File::options().append(true).open(self.dir.join("log"))?);
         }
         Ok(n)
@@ -593,7 +775,7 @@ impl Query {
         }
     }
 
-    pub fn fold<'a, T: Default + Send>(&'a self, f: impl Fn(&mut T, EntryRef<'a>) + Sync) -> Vec<T> {
+    pub fn fold<'a, T: Default + Send>(&'a self, f: impl Fn(&mut T, EntryRef<'a>) + Sync) -> Result<Vec<T>> {
         match self {
             Self::Indexed(n) => n.fold(f),
             Self::Scoped { entries, .. } => {
@@ -601,7 +783,7 @@ impl Query {
                 for e in entries {
                     f(&mut result, e.as_ref());
                 }
-                vec![result]
+                Ok(vec![result])
             }
         }
     }

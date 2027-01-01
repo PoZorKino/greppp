@@ -133,7 +133,7 @@ impl<'a> Stream<'a> {
         let re = self.printer.re;
         let count = opts.count && !opts.quiet && !opts.files_only;
         if count && opts.max_count.is_none() {
-            if let Some((lines, matches)) = re.boundary_counts(data, opts.invert) {
+            if let Some((lines, matches)) = re.fast_counts(data, opts.invert) {
                 self.hits += lines;
                 self.matches += matches;
                 return false;
@@ -327,6 +327,28 @@ mod tests {
             let mut out = Vec::new();
             let hit = stream(o, re, name, Chunks(input, size), &mut out).unwrap();
             assert_eq!((out, hit), want, "read size {size}, {:?}, invert={}, count={}, only={}, replace={}", re.ast, o.invert, o.count, o.only_matching, o.replace.is_some());
+        }
+    }
+
+    #[test]
+    fn ordered_matches_keep_overlapping_delimiters() {
+        let flags = Flags { multiline: true, ..Flags::default() };
+        let base = Opts { multiline: true, line_number: true, ..Opts::default() };
+        for (pattern, input) in [
+            (r"(?s)start.*finish\nfinish\n", b"start\nfinish\nfinish\nfinish\nother\n".as_slice()),
+            (r"(?s)start.*finish", b"start\nfinish\n\xffstart\nfinish\n"),
+            (r"(?s)start.*?finish", b"start\n\xff\nfinish\nstart\nfinish"),
+            (r"(?s)é.*?東京", "é\n東京\né\n東京".as_bytes()),
+        ] {
+            let re = Regex::new(pattern, flags).unwrap();
+            for opts in [
+                base.clone(),
+                Opts { count: true, ..base.clone() },
+                Opts { only_matching: true, ..base.clone() },
+                Opts { replace: Some(b"Z".to_vec()), ..base.clone() },
+            ] {
+                check(&opts, &re, input, &[1, 3, 5, 7, 19, 20, 64]);
+            }
         }
     }
 

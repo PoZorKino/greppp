@@ -1,5 +1,5 @@
 use super::exec::{self, Inst, Prog};
-use super::{Look, Regex};
+use super::{delimited::Delimited, Look, Regex, Special};
 
 #[derive(Clone, Copy)]
 struct Thread {
@@ -23,6 +23,7 @@ pub(crate) struct Cursor {
     seen: Vec<usize>,
     epoch: usize,
     best: Option<(usize, usize)>,
+    gap: Option<usize>,
 }
 
 impl Cursor {
@@ -35,6 +36,7 @@ impl Cursor {
             seen: vec![0; re.prog.insts.len()],
             epoch: 0,
             best: None,
+            gap: None,
         }
     }
 
@@ -44,11 +46,13 @@ impl Cursor {
         self.next.clear();
         self.stack.clear();
         self.best = None;
+        self.gap = None;
     }
 
     pub fn discard(&mut self, bytes: usize) {
         self.pos -= bytes;
         self.from = self.from.saturating_sub(bytes);
+        self.gap = self.gap.map(|s| s.saturating_sub(bytes));
         for t in &mut self.next {
             t.start = t.start.saturating_sub(bytes);
         }
@@ -59,12 +63,13 @@ impl Cursor {
     }
 
     pub fn replay_from(&self) -> usize {
-        self.best.map_or(self.pos, |(_, end)| end)
+        self.best.map_or(self.pos, |(_, end)| self.pos.min(end))
     }
 
     pub fn confirmed(&self) -> Option<(usize, usize)> {
         let (start, end) = self.best?;
-        (start < end && self.next.first()?.start == start).then_some((start, end))
+        let active = self.gap.or_else(|| self.next.first().map(|t| t.start))?;
+        (start < end && active == start).then_some((start, end))
     }
 
     fn pending(&self) -> Step {
@@ -74,7 +79,55 @@ impl Cursor {
         Step::Pending(start)
     }
 
+    fn ordered(&mut self, pieces: &[memchr::memmem::Finder<'_>], greedy: bool, h: &[u8], eof: bool) -> Step {
+        fn partial(bytes: &[u8], needle: &[u8]) -> usize {
+            let max = bytes.len().min(needle.len() - 1);
+            (1..=max).rev().find(|&n| bytes.ends_with(&needle[..n])).unwrap_or(0)
+        }
+        let (left, right) = (&pieces[0], &pieces[1]);
+        while self.pos <= h.len() {
+            if self.gap.is_none() {
+                let rest = &h[self.pos..];
+                let Some(i) = left.find(rest) else {
+                    if eof { return Step::Done; }
+                    self.pos = h.len() - partial(rest, left.needle());
+                    return Step::Pending(self.pos);
+                };
+                self.pos += i;
+                self.gap = Some(self.pos);
+                self.pos += left.needle().len();
+            }
+            let start = self.gap.unwrap();
+            let rest = &h[self.pos..];
+            let first = if greedy { None } else { right.find(rest) };
+            let check = &rest[..first.unwrap_or(rest.len())];
+            let valid = std::str::from_utf8(check).map_or_else(|e| e.valid_up_to(), |s| s.len());
+            if greedy {
+                if let Some(i) = memchr::memmem::rfind(&rest[..valid], right.needle()) {
+                    self.best = Some((start, self.pos + i + right.needle().len()));
+                }
+            } else if first == Some(valid) {
+                return Step::Match(start, self.pos + valid + right.needle().len());
+            }
+            if valid < check.len() || eof {
+                if let Some((s, e)) = self.best { return Step::Match(s, e); }
+                if valid == check.len() { break; }
+                self.gap = None;
+                self.pos += valid + 1;
+                continue;
+            }
+            self.pos = h.len() - partial(rest, right.needle());
+            return Step::Pending(start);
+        }
+        Step::Done
+    }
+
     pub fn advance(&mut self, re: &Regex, h: &[u8], eof: bool, any: bool, invert: bool) -> Step {
+        if let Some(Special::Delimited(d)) = &re.special {
+            if let Delimited::Ordered { pieces, gap: Some((greedy, true)) } = d.as_ref() {
+                return self.ordered(pieces, *greedy && !any, h, eof);
+            }
+        }
         let prog = &re.prog;
         if !prog.memo {
             return self.extended(prog, h, eof);
@@ -225,7 +278,10 @@ mod tests {
             for n in 1..256usize {
                 let mut input: Vec<u8> = (0..n.ilog2()).map(|i| if n & (1 << i) == 0 { b'a' } else { b'b' }).collect();
                 input.insert(n % (input.len() + 1), b'\n');
-                let expected = re.find_at(&input, 0).map_or(Step::Done, |(s, e)| Step::Match(s, e));
+                let mut caps = [None; 2];
+                let expected = if exec::search(&re.prog, &input, 0, &mut caps) {
+                    Step::Match(caps[0].unwrap(), caps[1].unwrap())
+                } else { Step::Done };
                 let mut cursor = Cursor::new(&re);
                 for size in 0..=input.len() {
                     let result = cursor.advance(&re, &input[..size], false, false, false);

@@ -1,7 +1,7 @@
 use super::{class, exec, Look, Node};
 
 pub(super) enum Delimited {
-    Ordered(Vec<memchr::memmem::Finder<'static>>),
+    Ordered { pieces: Vec<memchr::memmem::Finder<'static>>, gap: Option<(bool, bool)> },
     Trailing { last: u128, skip: class::Ranges },
     Fields { open: Option<u8>, fields: Vec<Field> },
 }
@@ -26,11 +26,16 @@ impl Delimited {
         if nodes.iter().any(|n| matches!(n, Node::Repeat { node, min: 0, max: None, .. }
             if matches!(node.as_ref(), Node::Any { .. }))) {
             let mut pieces = Vec::new();
+            let mut gap = None;
+            let mut repeats = 0;
             let mut literal = Vec::new();
             for item in nodes {
                 match item {
-                    Node::Lit { c, ci: false } if c.is_ascii() => literal.push(*c as u8),
-                    Node::Repeat { node, min: 0, max: None, .. } if matches!(node.as_ref(), Node::Any { .. }) => {
+                    Node::Lit { c, ci: false } => literal.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+                    Node::Repeat { node, min: 0, max: None, greedy } => {
+                        let Node::Any { nl } = node.as_ref() else { return None };
+                        repeats += 1;
+                        gap = Some((*greedy, *nl));
                         if !literal.is_empty() {
                             pieces.push(memchr::memmem::Finder::new(&literal).into_owned());
                             literal.clear();
@@ -42,7 +47,10 @@ impl Delimited {
             if !literal.is_empty() {
                 pieces.push(memchr::memmem::Finder::new(&literal).into_owned());
             }
-            return (pieces.len() >= 2).then(|| Box::new(Self::Ordered(pieces)));
+            if repeats != 1 || pieces.len() != 2 || pieces.iter().any(|p| p.needle().len() > 256) {
+                gap = None;
+            }
+            return (pieces.len() >= 2).then(|| Box::new(Self::Ordered { pieces, gap }));
         }
         let open = match nodes.first()? {
             Node::Look(Look::StartText | Look::StartLine) => None,
@@ -67,8 +75,26 @@ impl Delimited {
         Some(Box::new(Self::Fields { open, fields }))
     }
 
+    pub(super) fn span(&self, h: &[u8], start: usize, multiline: bool) -> Option<Option<(usize, usize)>> {
+        let Self::Ordered { pieces, gap: Some((greedy, nl)) } = self else { return None };
+        let Some(first) = pieces[0].find(h.get(start..)?) else { return Some(None) };
+        let a = start + first;
+        let after = a + pieces[0].needle().len();
+        let rest = &h[after..];
+        let last = if *greedy {
+            memchr::memmem::rfind(rest, pieces[1].needle())
+        } else {
+            pieces[1].find(rest)
+        };
+        let Some(last) = last else { return Some(None) };
+        let gap = &rest[..last];
+        if (!nl || !multiline) && memchr::memchr(b'\n', gap).is_some() { return None; }
+        std::str::from_utf8(gap).ok()?;
+        Some(Some((a, after + last + pieces[1].needle().len())))
+    }
+
     pub(super) fn search(&self, h: &[u8]) -> Option<bool> {
-        if let Self::Ordered(pieces) = self {
+        if let Self::Ordered { pieces, .. } = self {
             let Some(start) = pieces[0].find(h) else { return Some(false) };
             let mut end = start + pieces[0].needle().len();
             for piece in &pieces[1..] {

@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod checkpoint;
 mod daemon;
 mod engine;
 mod grep;
@@ -118,6 +120,12 @@ struct IndexArgs {
     no_ignore: bool,
     #[arg(long, default_value_t = 256)]
     max_filesize_mb: u64,
+    #[arg(long, conflicts_with = "legacy", help = "use the compact index format (default)")]
+    compact: bool,
+    #[arg(long, help = "write an index readable by 1.1.0")]
+    legacy: bool,
+    #[arg(long, conflicts_with_all = ["full", "hidden", "no_ignore", "background"], help = "rewrite existing content and filename caches without scanning files")]
+    repack: bool,
     #[arg(long, help = "rebuild from scratch")]
     full: bool,
     #[arg(long, default_value_t = store::DEFAULT_MEM_MB, help = "RAM budget while indexing, in MB")]
@@ -136,7 +144,30 @@ fn index_cmd(a: IndexArgs) -> anyhow::Result<i32> {
     } else {
         scan::configure_pool();
     }
-    let mut root = crate::store::canon(&a.dir)?;
+    let mut root = if a.repack && a.dir.is_absolute()
+        && (store::store_dir(&a.dir).join("MANIFEST").is_file() || names::names_dir(&a.dir).join("base").is_file())
+    {
+        a.dir.clone()
+    } else {
+        crate::store::canon(&a.dir)?
+    };
+    let compact = a.compact || (!a.legacy && !store::legacy_cache());
+    if a.repack {
+        let content = store::store_dir(&root).join("MANIFEST").is_file();
+        let filenames = names::names_dir(&root).join("base").is_file();
+        if !content && !filenames { anyhow::bail!("no cache rooted at {}", root.display()); }
+        let _names_lock = if filenames {
+            Some(names::Logger::lock(&root)?.ok_or_else(|| anyhow::anyhow!("filename cache in use by the daemon"))?)
+        } else { None };
+        if content {
+            let mut st = Store::open_root(&root)?;
+            let _lock = st.daemon_lock().ok_or_else(|| anyhow::anyhow!("content cache in use by the daemon"))?;
+            st.repack(compact)?;
+        }
+        if filenames { names::Names::open(&root)?.repack(compact)?; }
+        eprintln!("repacked {}", root.display());
+        return Ok(0);
+    }
     if let Some(anc) = store::ancestor(&root) {
         eprintln!(
             "{} is inside the index for {}, refreshing that one\n(`gpp forget {}` first if you want {} indexed on its own)",
@@ -152,18 +183,24 @@ fn index_cmd(a: IndexArgs) -> anyhow::Result<i32> {
         eprintln!("refreshed {}: +{} ~{} -{} in {:.2}s via {}", root.display(), d.added, d.changed, d.removed, d.secs, d.via);
         return Ok(0);
     }
-    let cfg = Config { root: root.clone(), hidden: a.hidden, no_ignore: a.no_ignore, max_filesize: a.max_filesize_mb << 20 };
+    let cfg = Config { root: root.clone(), compact, hidden: a.hidden, no_ignore: a.no_ignore, max_filesize: a.max_filesize_mb << 20 };
     if !a.full {
         if let Ok(mut st) = Store::open_root(&root) {
-            if st.cfg == cfg {
+            let mut stored = st.cfg.clone();
+            stored.compact = cfg.compact;
+            if stored == cfg {
+                let started = std::time::Instant::now();
                 let d = st.reconcile()?;
+                if st.cfg.compact != compact && (a.compact || a.legacy || store::legacy_cache()) {
+                    st.repack(compact)?;
+                }
                 eprintln!(
                     "refreshed {}: +{} ~{} -{} in {:.2}s via {} ({} segs)",
                     root.display(),
                     d.added,
                     d.changed,
                     d.removed,
-                    d.secs,
+                    started.elapsed().as_secs_f64(),
                     d.via,
                     st.segs.len()
                 );
@@ -288,7 +325,8 @@ fn sub<T: Parser>(name: &str, args: &[OsString]) -> T {
 fn main() {
     let args: Vec<OsString> = std::env::args_os().collect();
     let first = args.get(1).and_then(|a| a.to_str()).unwrap_or("");
-    if !matches!(first, "daemon" | "fsmonitor" | "forget" | "list" | "--help" | "-h" | "--version" | "-V" | "") {
+    let repacking = first == "index" && args.iter().any(|arg| arg == "--repack");
+    if !repacking && !matches!(first, "daemon" | "fsmonitor" | "forget" | "list" | "--help" | "-h" | "--version" | "-V" | "") {
         if store::ensure_daemon() && std::io::stderr().is_terminal() {
             eprintln!("gpp: started the background daemon so indexes stay live (GPP_NO_DAEMON=1 to stop that)");
         }

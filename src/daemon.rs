@@ -153,7 +153,7 @@ impl Root {
         self.last_rescan = Instant::now();
         self.rescan_cooldown = adaptive_cooldown(if self.polled { POLL_EVERY } else { CONTENT_RESCAN_MIN }, elapsed);
         self.dirty = false;
-        self.log(&format!("rescan +{} ~{} -{}", d.added, d.changed, d.removed), t);
+        self.log(&format!("rescan +{} ~{} -{} via {}", d.added, d.changed, d.removed, d.via), t);
         Ok(())
     }
 
@@ -516,13 +516,16 @@ pub fn run(dirs: Vec<PathBuf>) -> Result<i32> {
 
     let mut last_scan = Instant::now();
     loop {
-        if !pinned && last_scan.elapsed() > RESCAN_ROOTS {
+        if last_scan.elapsed() >= RESCAN_ROOTS {
             last_scan = Instant::now();
-            for sd in store::all() {
-                add_content(&sd, &mut watcher, &mut roots, &mut failed_content);
-            }
-            for r in names::all_roots() {
-                add_names(&r, &mut watcher, &mut loggers, &mut failed_names);
+            scan::refresh_background_limit();
+            if !pinned {
+                for sd in store::all() {
+                    add_content(&sd, &mut watcher, &mut roots, &mut failed_content);
+                }
+                for r in names::all_roots() {
+                    add_names(&r, &mut watcher, &mut loggers, &mut failed_names);
+                }
             }
         }
         for r in &mut roots {

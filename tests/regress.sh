@@ -111,6 +111,12 @@ same "everywhere refresh covers whole root" "$G find -Ec --in scoped/child" "ech
 same "limited reverse name sort" "$G find --in scoped -n1 -r -s name" "echo scoped/child/z"
 same "count ignores output limit" "$G find -c --in scoped -n1" "echo 5"
 
+printf 'unrelated\n123\n\nfooa\nfoob\nuntouched\nfooc' > preview.txt
+same "preview skips unrelated lines and preserves numbering" "$G replace --dry-run 'foo([a-c])' 'prefix-\$1' preview.txt" "printf 'preview.txt\n4: - fooa\n4: + prefix-a\n5: - foob\n5: + prefix-b\n7: - fooc\n7: + prefix-c\n\n'"
+same "replacement preserves gaps and final byte" "$G replace 'foo([a-c])' 'prefix-\$1' preview.txt >/dev/null && cat preview.txt" "printf 'unrelated\n123\n\nprefix-a\nprefix-b\nuntouched\nprefix-c'"
+printf 'α α\nα β\nx x' > pairs.txt
+same "backreferences without replacement captures" "$G replace -P '([a-zαβ]) \\1' same pairs.txt >/dev/null && cat pairs.txt" "printf 'same\nα β\nsame'"
+
 cd /; rm -rf "$W"
 [ $fail = 0 ] && echo ALL PASS
 exit $fail

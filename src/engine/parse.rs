@@ -271,6 +271,18 @@ impl P<'_> {
         }))
     }
 
+    fn named_reference(&mut self, close: char, ci: bool) -> Result<Node, ParseError> {
+        let start = self.pos;
+        while self.peek().is_some_and(|c| c != close) { self.pos += 1; }
+        let name: String = self.c[start..self.pos].iter().collect();
+        if name.is_empty() || !self.eat(close) {
+            return Err(self.err("invalid named backreference"));
+        }
+        let group = *self.names.get(&name).ok_or_else(|| self.err("unknown capture name"))?;
+        self.has_backref = true;
+        Ok(Node::Backref { group, ci })
+    }
+
     fn group(&mut self, fl: &mut Fl, depth: usize) -> Result<Option<Node>, ParseError> {
         if self.eat('?') {
             if self.pcre {
@@ -298,7 +310,13 @@ impl P<'_> {
             } else if matches!(self.peek(), Some('=') | Some('!')) || (self.peek() == Some('<') && matches!(self.peek_at(1), Some('=') | Some('!'))) {
                 return Err(self.err("look-around is not supported, use -P"));
             }
-            let named = if self.eat('P') {
+            let quoted = self.pcre && self.eat('\'');
+            let named = if quoted {
+                true
+            } else if self.eat('P') {
+                if self.pcre && self.eat('=') {
+                    return self.named_reference(')', fl.i).map(Some);
+                }
                 if !self.eat('<') {
                     return Err(self.err("expected < after (?P"));
                 }
@@ -307,9 +325,10 @@ impl P<'_> {
                 self.eat('<')
             };
             if named {
+                let close = if quoted { '\'' } else { '>' };
                 let s = self.pos;
                 while let Some(c) = self.peek() {
-                    if c == '>' {
+                    if c == close {
                         break;
                     }
                     if !(c.is_alphanumeric() || c == '_' || c == '.' || c == '[' || c == ']') {
@@ -318,7 +337,7 @@ impl P<'_> {
                     self.pos += 1;
                 }
                 let name: String = self.c[s..self.pos].iter().collect();
-                if !self.eat('>') || name.is_empty() {
+                if !self.eat(close) || name.is_empty() {
                     return Err(self.err("invalid group name"));
                 }
                 if name.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
@@ -449,7 +468,7 @@ impl P<'_> {
             't' => '\t',
             'r' => '\r',
             'f' => '\x0C',
-            'v' => '\x0B',
+            'v' if !self.pcre => '\x0B',
             'a' => '\x07',
             'e' if self.pcre => '\x1B',
             'x' => self.hex(2)?,
@@ -463,6 +482,15 @@ impl P<'_> {
         }))
     }
 
+    fn pcre_space(c: char) -> Ranges {
+        let r = match c {
+            'h' | 'H' => vec![(9, 9), (32, 32), (160, 160), (0x1680, 0x1680), (0x180e, 0x180e),
+                (0x2000, 0x200a), (0x202f, 0x202f), (0x205f, 0x205f), (0x3000, 0x3000)],
+            _ => vec![(10, 13), (0x85, 0x85), (0x2028, 0x2029)],
+        };
+        if c.is_ascii_uppercase() { class::complement(&r) } else { r }
+    }
+
     fn escape(&mut self, fl: &Fl, _in_class: bool) -> Result<Node, ParseError> {
         if let Some(c) = self.escape_char()? {
             return Ok(self.lit(c, fl));
@@ -474,6 +502,7 @@ impl P<'_> {
             'D' => Node::Class(class::complement(&if fl.u { class::digit() } else { class::ascii_class("digit").unwrap() })),
             'w' => self.cls(if fl.u { class::word().clone() } else { class::ascii_class("word").unwrap() }, fl),
             'W' => Node::Class(class::complement(&if fl.u { class::word().clone() } else { class::ascii_class("word").unwrap() })),
+            'h' | 'H' | 'v' | 'V' if self.pcre => Node::Class(Self::pcre_space(c)),
             's' => self.cls(class::space(), fl),
             'S' => Node::Class(class::complement(&class::space())),
             'p' => Node::Class(self.uclass(false, fl.i)?),
@@ -505,6 +534,18 @@ impl P<'_> {
             'Z' if self.pcre => Node::Look(Look::EndText),
             '<' => Node::Look(Look::WordStart),
             '>' => Node::Look(Look::WordEnd),
+            'k' | 'g' if self.pcre => {
+                let close = if self.eat('{') {
+                    '}'
+                } else if c == 'k' && self.eat('<') {
+                    '>'
+                } else if c == 'k' && self.eat('\'') {
+                    '\''
+                } else {
+                    return Err(self.err("expected a delimited capture name"));
+                };
+                self.named_reference(close, fl.i)?
+            }
             '1'..='9' => {
                 if !self.pcre {
                     return Err(self.err("backreferences are not supported, use -P"));
@@ -626,6 +667,7 @@ impl P<'_> {
             'D' => class::complement(&if fl.u { class::digit() } else { class::ascii_class("digit").unwrap() }),
             'w' => if fl.u { class::word().clone() } else { class::ascii_class("word").unwrap() },
             'W' => class::complement(&if fl.u { class::word().clone() } else { class::ascii_class("word").unwrap() }),
+            'h' | 'H' | 'v' | 'V' if self.pcre => Self::pcre_space(e),
             's' => class::space(),
             'S' => class::complement(&class::space()),
             'p' => self.uclass(false, fl.i)?,

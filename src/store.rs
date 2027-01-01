@@ -15,21 +15,27 @@ pub const DEFAULT_MEM_MB: usize = 384;
 pub struct Config {
     pub root: PathBuf,
     pub hidden: bool,
+    pub compact: bool,
     pub no_ignore: bool,
     pub max_filesize: u64,
 }
 
+pub fn legacy_cache() -> bool {
+    std::env::var_os("GPP_LEGACY_CACHE").is_some_and(|v| v == "1")
+}
+
 impl Config {
     pub fn new(root: PathBuf) -> Config {
-        Config { root, hidden: false, no_ignore: false, max_filesize: 256 << 20 }
+        Config { root, hidden: false, compact: !legacy_cache(), no_ignore: false, max_filesize: 256 << 20 }
     }
 
     fn save(&self, dir: &Path) -> Result<()> {
         let s = format!(
-            "root={}\nhidden={}\nno_ignore={}\nmax_filesize={}\n",
+            "root={}\nhidden={}\nno_ignore={}\ncompact={}\nmax_filesize={}\n",
             self.root.to_string_lossy(),
             self.hidden as u8,
             self.no_ignore as u8,
+            self.compact as u8,
             self.max_filesize
         );
         let tmp = dir.join("config.tmp");
@@ -41,9 +47,11 @@ impl Config {
     fn load(dir: &Path) -> Result<Config> {
         let s = std::fs::read_to_string(dir.join("config")).with_context(|| format!("no config in {}", dir.display()))?;
         let mut c = Config::new(PathBuf::new());
+        c.compact = false;
         for line in s.lines() {
             match line.split_once('=') {
                 Some(("root", v)) => c.root = PathBuf::from(v),
+                Some(("compact", v)) => c.compact = v == "1",
                 Some(("hidden", v)) => c.hidden = v == "1",
                 Some(("no_ignore", v)) => c.no_ignore = v == "1",
                 Some(("max_filesize", v)) => c.max_filesize = v.parse().unwrap_or(c.max_filesize),
@@ -340,23 +348,26 @@ impl Store {
         let names: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let failed: Mutex<Option<anyhow::Error>> = Mutex::new(None);
         let counts = Counts::default();
-        let write_part = |mut b: Builder| {
+        let write_part = |mut b: Builder, pack: bool| {
             counts.add(&b);
             let name = format!("seg-{:010}.gpp", seq.fetch_add(1, Ordering::Relaxed));
-            match seg::write_builders(&dir.join(&name), std::slice::from_mut(&mut b)) {
+            match seg::write_part(&dir.join(&name), std::slice::from_mut(&mut b), cfg.compact, pack) {
                 Ok(_) => names.lock().unwrap().push(name),
                 Err(e) => *failed.lock().unwrap() = Some(e),
             }
         };
         #[cfg(windows)]
         let usn_pos = crate::usn::position(&cfg.root);
-        let rest = scan::full(&cfg, mem_budget, &write_part);
+        #[cfg(target_os = "linux")]
+        let snapshot = crate::checkpoint::Snapshot::new();
+        let rest = scan::full(&cfg, mem_budget, &|b| write_part(b, false), #[cfg(target_os = "linux")] &snapshot);
         let mut tail = Builder::default();
         for b in rest {
             tail.absorb(b);
         }
-        if !tail.docs.is_empty() || names.lock().unwrap().is_empty() {
-            write_part(tail);
+        let single = names.lock().unwrap().is_empty();
+        if !tail.docs.is_empty() || single {
+            write_part(tail, single);
         }
         if let Some(e) = failed.lock().unwrap().take() {
             return Err(e);
@@ -380,6 +391,8 @@ impl Store {
             seg::WriteStats { bytes: s.len() as u64, trigrams: s.ntri, postings: 0 }
         };
         store.gc();
+        #[cfg(target_os = "linux")]
+        snapshot.save(&store.dir, &store.cfg);
         clear_building(&store.cfg.root);
         Ok((
             store,
@@ -421,17 +434,18 @@ impl Store {
     }
 
     pub fn live(&self) -> HashMap<String, (u64, i64)> {
-        let mut seen: HashMap<String, Option<(u64, i64)>> = HashMap::new();
-        for s in self.segs.iter().rev() {
-            for id in 0..s.ndocs as u32 {
-                let d = s.doc(id);
-                if !seen.contains_key(d.path) {
-                    let v = if d.flag == DELETED { None } else { Some((d.size, d.mtime)) };
-                    seen.insert(d.path.to_string(), v);
+        let mut live = HashMap::with_capacity(self.segs.first().map_or(0, |s| s.ndocs));
+        for seg in &self.segs {
+            for id in (0..seg.ndocs as u32).rev() {
+                let doc = seg.doc(id);
+                if doc.flag == DELETED {
+                    live.remove(doc.path);
+                } else {
+                    live.insert(doc.path.to_owned(), (doc.size, doc.mtime));
                 }
             }
         }
-        seen.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).collect()
+        live
     }
 
     pub fn live_files(&self) -> usize {
@@ -448,11 +462,26 @@ impl Store {
         n
     }
 
+    pub fn repack(&mut self, compact: bool) -> Result<()> {
+        let lock = lock_file(&self.dir.join("write.lock"))?;
+        lock.lock()?;
+        self.cfg = Config::load(&self.dir)?;
+        self.reload()?;
+        let modified = std::fs::metadata(self.dir.join("MANIFEST"))?.modified()?;
+        self.cfg.compact = compact;
+        self.merge_locked(0)?;
+        self.cfg.save(&self.dir)?;
+        File::options().write(true).open(self.dir.join("MANIFEST"))?.set_modified(modified)?;
+        self.gc();
+        Ok(())
+    }
+
     pub fn commit(&mut self, b: &mut Builder) -> Result<()> {
         let lock = lock_file(&self.dir.join("write.lock"))?;
         lock.lock()?;
+        self.cfg.compact = Config::load(&self.dir)?.compact;
         let name = next_name(&self.dir);
-        seg::write_builders(&self.dir.join(&name), std::slice::from_mut(b))?;
+        seg::write_builders(&self.dir.join(&name), std::slice::from_mut(b), self.cfg.compact)?;
         let mut names = read_manifest(&self.dir)?;
         names.push(name);
         write_manifest(&self.dir, &names)?;
@@ -489,54 +518,75 @@ impl Store {
         }
 
         let mut docs: Vec<Doc> = Vec::new();
-        let mut maps: Vec<Vec<u32>> = Vec::with_capacity(n);
+        let mut maps = Vec::with_capacity(n);
         for (si, s) in segs.iter().enumerate() {
-            let mut m = vec![u32::MAX; s.ndocs];
+            let base = docs.len() as u32;
+            let mut m = (keep[si].iter().any(|&x| !x)).then(|| vec![u32::MAX; s.ndocs]);
             for id in 0..s.ndocs as u32 {
                 if keep[si][id as usize] {
-                    m[id as usize] = docs.len() as u32;
+                    if let Some(map) = &mut m { map[id as usize] = docs.len() as u32; }
                     let d = s.doc(id);
                     docs.push(Doc { path: d.path.to_string(), size: d.size, mtime: d.mtime, flag: d.flag });
                 }
             }
-            maps.push(m);
+            maps.push((base, m));
         }
 
-        let mut tris: Vec<u32> = segs.iter().flat_map(|s| (0..s.ntri).map(move |i| s.trigram_at(i))).collect();
-        tris.push(seg::SKIP_KEY);
-        tris.sort_unstable();
-        tris.dedup();
+        let keys: usize = segs.iter().map(|s| s.ntri).sum();
+        let mut tris = Vec::with_capacity(keys.min(1 << 20));
+        if keys > 128 * 1024 {
+            let mut bits = vec![0u64; 1 << 18];
+            for seg in segs {
+                for i in 0..seg.ntri {
+                    let t = seg.trigram_at(i) as usize;
+                    if t > seg::SKIP_KEY as usize { bail!("invalid trigram in index"); }
+                    bits[t / 64] |= 1 << (t % 64);
+                }
+            }
+            for (i, mut word) in bits.into_iter().enumerate() {
+                while word != 0 {
+                    tris.push(i as u32 * 64 + word.trailing_zeros());
+                    word &= word - 1;
+                }
+            }
+        } else {
+            tris.extend(segs.iter().flat_map(|s| (0..s.ntri).map(move |i| s.trigram_at(i))));
+            tris.sort_unstable();
+            tris.dedup();
+        }
+        if tris.last() != Some(&seg::SKIP_KEY) { tris.push(seg::SKIP_KEY); }
         let maps = &maps;
         let encode = |ts: &[u32]| {
             let mut cur: Vec<usize> = segs.iter().map(|s| s.lower_bound(ts[0])).collect();
             let mut raw = Vec::new();
-            seg::encode_lists(ts.iter().map(|&t| {
+            seg::encode_lists(ts, self.cfg.compact.then_some(docs.len()), |t, v| {
                 if t == seg::SKIP_KEY {
                     // Some source segments may predate the skipped-file list.
-                    let ids = docs.iter().enumerate()
-                        .filter_map(|(id, d)| (d.flag == seg::SKIPPED).then_some(id as u32))
-                        .collect();
-                    return (t, ids);
+                    v.extend(docs.iter().enumerate()
+                        .filter_map(|(id, d)| (d.flag == seg::SKIPPED).then_some(id as u32)));
+                    return;
                 }
-                let mut v = Vec::new();
                 for (si, s) in segs.iter().enumerate() {
                     let c = &mut cur[si];
                     while *c < s.ntri && s.trigram_at(*c) < t {
                         *c += 1;
                     }
                     if *c < s.ntri && s.trigram_at(*c) == t {
-                        raw.clear();
-                        s.postings_at(*c, &mut raw);
-                        for &id in &raw {
-                            let m = maps[si][id as usize];
-                            if m != u32::MAX {
-                                v.push(m);
+                        let (base, map) = &maps[si];
+                        if let Some(map) = map {
+                            raw.clear();
+                            s.postings_at(*c, 0, &mut raw);
+                            for &id in &raw {
+                                let m = map[id as usize];
+                                if m != u32::MAX { v.push(m); }
                             }
+                        } else {
+                            s.postings_at(*c, *base, v);
                         }
+                        *c += 1;
                     }
                 }
-                (t, v)
-            }))
+            })
         };
         let batch = 2048 * rayon::current_num_threads().max(1) * 2;
         let chunks = tris.chunks(batch).flat_map(|big| big.par_chunks(2048).map(encode).collect::<Vec<_>>());
@@ -666,8 +716,26 @@ impl Store {
 
     fn full_reconcile(&mut self) -> Result<Delta> {
         let start = Instant::now();
+        #[cfg(target_os = "linux")]
+        if let Some(changes) = crate::checkpoint::resume(self) {
+            let added = changes.added;
+            let changed = changes.files.len() - added;
+            let removed = changes.removed.len();
+            let mut b = scan::index_paths(&self.cfg, changes.files);
+            let complete = b.docs.len() == added + changed;
+            for k in changes.removed {
+                b.add(Doc::tombstone(k), &[]);
+            }
+            if !b.docs.is_empty() { self.commit(&mut b)?; }
+            if let Some(snapshot) = changes.snapshot.filter(|_| complete) {
+                snapshot.save(&self.dir, &self.cfg);
+            }
+            return Ok(Delta { via: "directory checkpoint", added, changed, removed, secs: start.elapsed().as_secs_f64() });
+        }
+        #[cfg(target_os = "linux")]
+        let snapshot = crate::checkpoint::Snapshot::new();
         let live = self.live();
-        let found = scan::stat_walk(&self.cfg, &self.cfg.root);
+        let found = scan::stat_walk_tracked(&self.cfg, &self.cfg.root, #[cfg(target_os = "linux")] Some(&snapshot));
         let mut present: HashSet<String> = HashSet::with_capacity(found.len());
         let mut todo = Vec::new();
         let mut added = 0;
@@ -687,6 +755,8 @@ impl Store {
             present.insert(rel);
         }
         let mut b = scan::index_paths(&self.cfg, todo);
+        #[cfg(target_os = "linux")]
+        if b.docs.len() != added + changed { snapshot.invalidate(); }
         let mut removed = 0;
         for k in live.keys() {
             if !present.contains(k) {
@@ -697,6 +767,8 @@ impl Store {
         if !b.docs.is_empty() {
             self.commit(&mut b)?;
         }
+        #[cfg(target_os = "linux")]
+        snapshot.save(&self.dir, &self.cfg);
         Ok(Delta { via: "full scan", added, changed, removed, secs: start.elapsed().as_secs_f64() })
     }
 }
@@ -710,12 +782,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gpp-compact-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = Config::new(dir.clone());
+        cfg.save(&dir).unwrap();
         let doc = |path: &str, flag| Doc { path: path.into(), flag, size: 5, mtime: 0 };
         let mut base = Builder::default();
         for path in ["keep", "gone", "edited", "binary"] {
             base.add(doc(path, seg::LIVE), &[1]);
         }
-        seg::write_builders(&dir.join("seg-0000000001.gpp"), &mut [base]).unwrap();
+        seg::write_builders(&dir.join("seg-0000000001.gpp"), &mut [base], false).unwrap();
         write_manifest(&dir, &["seg-0000000001.gpp".into()]).unwrap();
         let mut store = Store { segs: load_segs(&dir).unwrap(), dir: dir.clone(), cfg };
         for n in 0..15 {

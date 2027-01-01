@@ -62,17 +62,14 @@ struct Change {
     lines: Vec<(usize, Vec<u8>, Vec<u8>)>,
 }
 
-fn replace_in(m: &Regex, hay: &[u8], rep: &[u8], literal: bool, dst: &mut Vec<u8>) -> usize {
-    let mut caps = vec![None; m.slots()];
+fn replace_in(m: &Regex, hay: &[u8], rep: &[u8], literal: bool, dst: &mut Vec<u8>, caps: &mut [Option<usize>]) -> usize {
     let mut n = 0;
     let mut pos = 0;
     let mut last = 0;
     let mut last_end: Option<usize> = None;
     while pos <= hay.len() {
-        for c in caps.iter_mut() {
-            *c = None;
-        }
-        if !m.captures_at(hay, pos, &mut caps) {
+        caps.fill(None);
+        if !m.captures_at(hay, pos, caps) {
             break;
         }
         let (s, e) = (caps[0].unwrap(), caps[1].unwrap());
@@ -84,7 +81,7 @@ fn replace_in(m: &Regex, hay: &[u8], rep: &[u8], literal: bool, dst: &mut Vec<u8
         if literal {
             dst.extend_from_slice(rep);
         } else {
-            m.interpolate(&caps, hay, rep, dst);
+            m.interpolate(caps, hay, rep, dst);
         }
         n += 1;
         last = e;
@@ -103,53 +100,41 @@ fn next_char(h: &[u8], i: usize) -> usize {
     j
 }
 
-fn rewrite(m: &Regex, data: &[u8], rep: &[u8], literal: bool, multiline: bool) -> Option<(Vec<u8>, Change)> {
-    if data[..data.len().min(BINARY_PROBE)].contains(&0) || (multiline && !m.is_match(data)) {
+fn rewrite(m: &Regex, data: &[u8], rep: &[u8], literal: bool, multiline: bool, preview: bool) -> Option<(Vec<u8>, Change)> {
+    if memchr::memchr(0, &data[..data.len().min(BINARY_PROBE)]).is_some() || (multiline && !m.is_match(data)) {
         return None;
     }
-    if multiline {
-        let mut out = Vec::with_capacity(data.len() + data.len() / 8);
-        let mut change = Change { path: PathBuf::new(), count: 0, lines: Vec::new() };
-        change.count = replace_in(m, data, rep, literal, &mut out);
-        if out == data {
-            return None;
-        }
-        return Some((out, change));
-    }
-    let mut out: Option<Vec<u8>> = None;
+    let literal = literal || !rep.contains(&b'$');
+    let mut caps = vec![None; if literal { 2 } else { m.slots() }];
     let mut change = Change { path: PathBuf::new(), count: 0, lines: Vec::new() };
-    let mut line_buf = Vec::new();
-    let mut off = 0usize;
-    for (i, line) in data.split_inclusive(|&b| b == b'\n').enumerate() {
-        let (body, nl) = match line.last() {
-            Some(b'\n') => (&line[..line.len() - 1], &b"\n"[..]),
-            _ => (line, &b""[..]),
-        };
-        if !m.is_match(body) {
-            if let Some(buf) = out.as_mut() {
-                buf.extend_from_slice(line);
-            }
-            off += line.len();
-            continue;
-        }
-        line_buf.clear();
-        let n = replace_in(m, body, rep, literal, &mut line_buf);
-        if n > 0 && line_buf != body {
-            let buf = out.get_or_insert_with(|| {
-                let mut v = Vec::with_capacity(data.len() + data.len() / 8);
-                v.extend_from_slice(&data[..off]);
-                v
-            });
-            change.count += n;
-            change.lines.push((i + 1, body.to_vec(), line_buf.clone()));
-            buf.extend_from_slice(&line_buf);
-            buf.extend_from_slice(nl);
-        } else if let Some(buf) = out.as_mut() {
-            buf.extend_from_slice(line);
-        }
-        off += line.len();
+    if multiline {
+        let mut out = Vec::with_capacity(data.len());
+        change.count = replace_in(m, data, rep, literal, &mut out, &mut caps);
+        return (out != data).then_some((out, change));
     }
-    out.map(|o| (o, change))
+    let mut out = Vec::new();
+    let mut line_buf = Vec::new();
+    let mut copied = 0;
+    let mut number = 1;
+    crate::grep::matching_lines(m, data, |start, end| {
+        let body = &data[start..end];
+        line_buf.clear();
+        let n = replace_in(m, body, rep, literal, &mut line_buf, &mut caps);
+        if n == 0 || line_buf == body { return; }
+        if preview {
+            number += memchr::memchr_iter(b'\n', &data[copied..start]).count();
+            change.lines.push((number, body.to_vec(), line_buf.clone()));
+        } else {
+            if change.count == 0 { out.reserve(data.len()); }
+            out.extend_from_slice(&data[copied..start]);
+            out.extend_from_slice(&line_buf);
+        }
+        copied = end;
+        change.count += n;
+    });
+    if change.count == 0 { return None; }
+    if !preview { out.extend_from_slice(&data[copied..]); }
+    Some((out, change))
 }
 
 fn unescape(s: &str) -> Vec<u8> {
@@ -239,7 +224,7 @@ fn go(a: &ReplaceArgs, query: &Query, m: Regex) -> Result<i32> {
         .par_iter()
         .filter_map(|p| {
             let data = std::fs::read(p).ok()?;
-            let (out, mut change) = rewrite(&m, &data, rep, literal, a.multiline)?;
+            let (out, mut change) = rewrite(&m, &data, rep, literal, a.multiline, a.dry_run)?;
             change.path = p.clone();
             if !a.dry_run {
                 if let Err(e) = write_in_place(p, &out) {
@@ -274,7 +259,7 @@ fn go(a: &ReplaceArgs, query: &Query, m: Regex) -> Result<i32> {
     }
     changes.sort_by(|x, y| x.path.cmp(&y.path));
 
-    let mut out = std::io::stdout().lock();
+    let mut out = std::io::BufWriter::with_capacity(64 * 1024, std::io::stdout().lock());
     let mut total = 0;
     for c in &changes {
         total += c.count;
@@ -289,6 +274,7 @@ fn go(a: &ReplaceArgs, query: &Query, m: Regex) -> Result<i32> {
             writeln!(out, "{}: {}", shown(&c.path), c.count)?;
         }
     }
+    out.flush()?;
     drop(out);
 
     if !a.dry_run && !changes.is_empty() {

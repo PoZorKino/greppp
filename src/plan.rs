@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 const MAX_SET: usize = 64;
-const MAX_CLASS: usize = 16;
+const MAX_CLASS: usize = 32;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Query {
@@ -52,6 +52,7 @@ fn char_bytes(c: u32) -> Option<Vec<u8>> {
 
 fn analyze(n: &Node) -> Info {
     match n {
+        Node::Around { node, negate: false, .. } => Info::unknown(to_query(analyze(node))),
         Node::Empty | Node::Look(_) | Node::Around { .. } => Info::Exact(one(Vec::new())),
         Node::Lit { c, ci } => {
             let mut set = Set::new();
@@ -82,6 +83,17 @@ fn analyze(n: &Node) -> Info {
         Node::Any { .. } | Node::Backref { .. } => Info::unknown(Query::All),
         Node::Group { node, .. } | Node::Atomic(node) => analyze(node),
         Node::Repeat { max: Some(0), .. } => Info::Exact(one(Vec::new())),
+        Node::Repeat { node, min: 0, max: Some(max @ 1..=3), .. } => {
+            let Info::Exact(unit) = analyze(node) else { return Info::unknown(Query::All) };
+            let mut all = one(Vec::new());
+            let mut tail = all.clone();
+            for _ in 0..*max {
+                if all.len() + tail.len() * unit.len() > MAX_SET { return Info::unknown(Query::All); }
+                tail = cross(&tail, &unit);
+                all.extend(tail.iter().cloned());
+            }
+            Info::Exact(all)
+        }
         Node::Repeat { min: 0, .. } => Info::unknown(Query::All),
         Node::Repeat { node, min, max, .. } => repeat(analyze(node), *min, *max),
         Node::Concat(subs) => concat(subs),
@@ -135,6 +147,10 @@ fn concat(subs: &[Node]) -> Info {
         }
     };
     for s in subs {
+        if let Node::Around { node, negate: false, .. } = s {
+            parts.push(to_query(analyze(node)));
+            continue;
+        }
         let (next, split) = match analyze(s) {
             Info::Exact(set) => (set, None),
             Info::Split { prefix, inner, suffix } => (prefix, Some((inner, suffix))),
@@ -152,7 +168,8 @@ fn concat(subs: &[Node]) -> Info {
         }
     }
     match prefix {
-        None => Info::Exact(cur),
+        None if parts.is_empty() => Info::Exact(cur),
+        None => Info::Split { prefix: cur.clone(), inner: Query::And(parts), suffix: cur },
         Some(prefix) => Info::Split { prefix, inner: Query::And(parts), suffix: cur },
     }
 }
@@ -293,6 +310,20 @@ pub fn eval(q: &Query, idx: &Segment) -> Option<Vec<u32>> {
             acc
         }
         Query::Or(qs) => {
+            if qs.len() >= 4 && qs.iter().all(|q| matches!(q, Query::Tri(_))) && cost(q, idx) > idx.ndocs / 8 {
+                let mut bits = vec![0u64; idx.ndocs.div_ceil(64)];
+                let mut ids = Vec::new();
+                for q in qs {
+                    if let Query::Tri(t) = q { idx.union_into(*t, &mut bits); }
+                }
+                for (i, mut word) in bits.into_iter().enumerate() {
+                    while word != 0 {
+                        ids.push(i as u32 * 64 + word.trailing_zeros());
+                        word &= word - 1;
+                    }
+                }
+                return Some(ids);
+            }
             let mut acc = Vec::new();
             for q in qs {
                 match eval(q, idx) {
@@ -419,6 +450,19 @@ mod tests {
     }
 
     #[test]
+    fn optional_runs_and_positive_assertions() {
+        assert_eq!(p("abx?y", false), p("aby|abxy", false));
+        assert_eq!(p("abx{0,2}y", false), p("aby|abxy|abxxy", false));
+        assert_ne!(p("[A-Z]+ms", false), "*");
+        assert_eq!(p("abx?", false), "*");
+        let pc = |pattern| plan(&Regex::new(pattern, Flags { pcre: true, ..Flags::default() }).unwrap().ast);
+        assert_eq!(pc(r"(?=foo).."), Query::Tri(trigram(b"foo")));
+        assert_eq!(pc(r"(?<=abc)x"), Query::Tri(trigram(b"abc")));
+        assert_eq!(pc(r"(?!foo).."), Query::All);
+        assert_eq!(pc(r"ab(?=c)c"), Query::Tri(trigram(b"abc")));
+    }
+
+    #[test]
     fn repeat_plans_keep_all_matches() {
         fn allows(q: &Query, tris: &BTreeSet<u32>) -> bool {
             match q {
@@ -429,7 +473,7 @@ mod tests {
             }
         }
         for pat in [
-            "ab[ab]+ba", "ab(?:a|bb){1,3}ba", "a[ab]{2,}a", "a(?:ab|ba)+a",
+            "ab[ab]?ba", "ab(?:a|bb){0,2}ba", "ab[ab]+ba", "ab(?:a|bb){1,3}ba", "a[ab]{2,}a", "a(?:ab|ba)+a",
             "ab(?:a|)+ba", "(?:ab+)+ba", "(?:a+b){2,3}", "a[ab]*ba", "ab[ab]{0}ba",
         ] {
             let re = Regex::new(pat, Flags::default()).unwrap();

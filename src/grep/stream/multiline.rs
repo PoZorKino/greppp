@@ -10,6 +10,7 @@ pub(super) struct Multiline {
     region: Option<Hit>,
     last_end: Option<usize>,
     exhausted: bool,
+    in_run: bool,
     has_text_start: bool,
 }
 
@@ -41,11 +42,19 @@ impl Multiline {
             region: None,
             last_end: None,
             exhausted: false,
+            in_run: false,
             has_text_start: re.prog.has_text_start(),
         }
     }
 
     pub fn feed(&mut self, state: &mut Stream<'_>, opts: &mut Opts, block: &[u8], eof: bool) -> bool {
+        if opts.count && !opts.invert && !opts.quiet && !opts.files_only && !opts.json && opts.max_count.is_none() {
+            if let Some(n) = state.printer.re.multiline_count(block, &mut self.in_run) {
+                state.hits += n;
+                state.matches += n;
+                return eof;
+            }
+        }
         self.data.extend_from_slice(block);
         let re = state.printer.re;
         let absolute = re.prog.starts_at_text();
@@ -136,7 +145,7 @@ impl Multiline {
                     let start = line_start(d, s);
                     state.region(opts, d, &mut self.sent, Hit { start, end });
                 }
-                retain = line_start(d, e);
+                retain = line_start(d, e).min(self.cursor.replay_from());
             }
         }
         let summary = any || opts.count && !opts.invert && !absolute;

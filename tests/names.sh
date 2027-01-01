@@ -23,6 +23,11 @@ check "scoped to subdir" "$(cd mm && find . -iname '*slab*' | wc -l)" "$(cd mm &
 check "du total, disk usage" "$(du -sB1 . | cut -f1)" "$($G du -b . </dev/null | tail -1 | awk '{print $1}')"
 check "du per child" "$(du -B1 --max-depth=1 . | grep -v '\s\.$' | sort | md5sum | cut -c1-8)" "$($G du -b -d1 . </dev/null | grep -v total | awk '{sub(/\/$/,"",$2); print $1"\t./"$2}' | grep -v '\./[^/]*$' >/dev/null; $G du -b -d1 . </dev/null | grep -v total | awk '$2 ~ /\/$/ {sub(/\/$/,"",$2); print $1"\t./"$2}' | sort | md5sum | cut -c1-8)"
 check "du mm, apparent" "$(du -sb mm | cut -f1)" "$($G du -b --apparent mm </dev/null | tail -1 | awk '{print $1}')"
+for key in path name time size; do
+  check "top results by $key" "$($G find -s "$key" -r | head -n 23 | md5sum)" "$($G find -s "$key" -r -n 23 | md5sum)"
+done
+check "largest children" "$($G du -b . | head -n 5 | md5sum)" "$($G du -b -n5 . | sed '$d' | md5sum)"
+
 rm -rf "$W"
 [ $fail = 0 ] && echo ALL SAME AS find/du
 exit $fail
