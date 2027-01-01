@@ -2,7 +2,7 @@ use super::{class, exec::decode, Node};
 
 pub(super) struct Sequence {
     first: Set,
-    next: Set,
+    next: Option<Set>,
     count: usize,
 }
 
@@ -55,6 +55,10 @@ fn masks(set: &[bool;256]) -> Option<[[u8;16];2]> {
 impl Sequence {
     pub(super) fn compile(node: &Node) -> Option<Box<Self>> {
         if !std::arch::is_x86_feature_detected!("avx2") { return None; }
+        if let Node::Repeat { node, min: 2, .. } = node {
+            let Node::Class(ranges) = node.as_ref() else { return None };
+            return Some(Box::new(Self { first: Set::new(ranges)?, next: None, count: 1 }));
+        }
         let Node::Concat(nodes) = node else { return None };
         let mut body = nodes.as_slice();
         while let [Node::Repeat { min: 0, .. }, rest @ ..] = body { body = rest; }
@@ -72,7 +76,7 @@ impl Sequence {
             }
         }
         if single(a) && single(b) {
-            return Some(Box::new(Self { first: Set::new(ranges(a)?)?, next: Set::new(ranges(b)?)?, count: 1 }));
+            return Some(Box::new(Self { first: Set::new(ranges(a)?)?, next: Some(Set::new(ranges(b)?)?), count: 1 }));
         }
         let Node::Class(first) = a else { return None };
         let Node::Repeat { node, min: min @ 1.., .. } = b else { return None };
@@ -82,7 +86,7 @@ impl Sequence {
         let Node::Class(gap) = node.as_ref() else { return None };
         if first != last || !class::intersect(first, gap).is_empty() { return None; }
         let gap = class::difference(gap, &vec![(10,10)]);
-        Some(Box::new(Self { first: Set::new(first)?, next: Set::new(&gap)?, count: *min as usize + 1 }))
+        Some(Box::new(Self { first: Set::new(first)?, next: Some(Set::new(&gap)?), count: *min as usize + 1 }))
     }
 
     pub(super) fn search(&self, h: &[u8]) -> Option<bool> {
@@ -96,7 +100,8 @@ impl Sequence {
         use std::arch::x86_64::*;
         let expand = |v: [u8;16]| _mm256_broadcastsi128_si256(_mm_loadu_si128(v.as_ptr().cast()));
         let [lo,hi] = self.first.masks.map(expand);
-        let [nl,nh] = self.next.masks.map(expand);
+        let next = self.next.as_ref().unwrap_or(&self.first);
+        let [nl,nh] = next.masks.map(expand);
         let mask = _mm256_set1_epi8(15);
         let test = |v, low, high| {
             let x = _mm256_shuffle_epi8(low, _mm256_and_si256(v,mask));
@@ -123,12 +128,12 @@ impl Sequence {
                     if len == 0 { break; }
                     i += len;
                     if self.count == 1 {
-                        if i < h.len() && self.next.len_at(h,i) != 0 { return Some(true); }
+                        if i < h.len() && next.len_at(h,i) != 0 { return Some(true); }
                         break;
                     }
                     n += 1;
                     if n == self.count { return Some(true); }
-                    if i < h.len() { i += self.next.len_at(h,i); }
+                    if i < h.len() { i += next.len_at(h,i); }
                 }
                 if self.count > 1 {
                     hits &= u32::MAX.checked_shl((i-pos+1) as u32).unwrap_or(0);
@@ -136,6 +141,32 @@ impl Sequence {
             }
             if pos == h.len()-33 { return Some(false); }
             pos = (pos+32).min(h.len()-33);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Flags, Regex};
+
+    #[test]
+    fn repeated_class_compares_adjacent_scalars() {
+        for pattern in [r"\p{N}{2,}", r"\d{2,4}", r"\p{Lu}{2}", r"[a-zα-ω]{2,}"] {
+            let re = Regex::new(pattern, Flags::default()).unwrap();
+            for start in 0..=65 {
+                for pair in [
+                    "١2".as_bytes(), "8٣".as_bytes(), "１𝟜".as_bytes(), "3.4".as_bytes(),
+                    "Ⅺ½".as_bytes(), "AΣ".as_bytes(), "πx".as_bytes(), "𝟜".as_bytes(),
+                    b"1\xff2", b"1\xd9", b"1\n3", b"\x8024", b"1\xc02",
+                ] {
+                    let mut h = vec![b'!'; start];
+                    h.extend_from_slice(pair);
+                    for pad in [0, 35] {
+                        h.extend(std::iter::repeat_n(b'!', pad));
+                        assert_eq!(re.is_match(&h), re.find_at(&h, 0).is_some(), "{pattern} {h:?}");
+                    }
+                }
+            }
         }
     }
 }

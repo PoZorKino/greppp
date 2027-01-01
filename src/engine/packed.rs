@@ -13,6 +13,7 @@ pub(super) struct Packed {
     entry: usize,
     literals: Vec<Vec<u8>>,
     word: bool,
+    single_byte: bool,
     ci: bool,
 }
 
@@ -125,21 +126,23 @@ impl Packed {
                 if (2..=8).contains(&ls.len()) && ls.iter().all(|l| l.bytes.len() >= 3 && l.bytes.is_ascii()) {
                     let mut masks = [[0;16];4];
                     for (i, l) in ls.iter().enumerate() {
+                        masks[3][(l.bytes[0] >> 4) as usize] |= 1 << i;
                         for (j, &b) in l.bytes[..3].iter().enumerate() {
                             masks[j][(b & 15) as usize] |= 1 << i;
                         }
                     }
-                    return Some(Box::new(Self { masks, ci: false, word: false, entry: 1, pairs: ls.len(), literals: ls.iter().map(|l| l.bytes.clone()).collect(), offset: 2 }));
+                    return Some(Box::new(Self { masks, ci: false, word: false, single_byte: false, entry: 1, pairs: ls.len(), literals: ls.iter().map(|l| l.bytes.clone()).collect(), offset: 2 }));
                 }
             }
             use super::Node;
             if let Node::Concat(v) = node {
                 if let [Node::Look(Look::Word), inner, Node::Look(Look::Word)] = v.as_slice() {
                     if let Some(words) = Self::words(inner) {
-                        let mut p = Self { entry: 1, ci: false, word: true, literals: Vec::new(),
+                        let mut p = Self { entry: 1, ci: false, word: true, single_byte: false, literals: Vec::new(),
                             masks: [[0;16];4], pairs: 0, offset: 1 };
                         for word in words {
                             if word.len() == 1 {
+                                p.single_byte = true;
                                 p.add(&word, &[])?;
                                 for row in &mut p.masks[2..] {
                                     for mask in row { *mask |= 1 << (p.pairs-1); }
@@ -158,7 +161,7 @@ impl Packed {
                 for (i, w) in words.iter().enumerate() {
                     for j in 0..3 { masks[j][(w[j] & 15) as usize] |= 1 << i; }
                 }
-                return Some(Box::new(Self { masks, ci: true, word: false, entry: 1, pairs: words.len(),
+                return Some(Box::new(Self { masks, ci: true, word: false, single_byte: false, entry: 1, pairs: words.len(),
                     literals: words, offset: 2 }));
             }
             let entry = match prog.insts.get(1..6) {
@@ -167,9 +170,9 @@ impl Packed {
                         && ascii[(*b >> 6) as usize] & (1 << (*b & 63)) == 0 => 5,
                 _ => 1,
             };
-            let mut filter = Self { entry, ci: false, word: false, literals: Vec::new(), masks: [[0;16];4], pairs: 0, offset: 1 };
-            let mut farther = Self { entry, ci: false, word: false, literals: Vec::new(), masks: [[0;16];4], pairs: 0, offset: 2 };
-            let mut fourth = Self { entry, ci: false, word: false, literals: Vec::new(), masks: [[0;16];4], pairs: 0, offset: 3 };
+            let mut filter = Self { entry, ci: false, word: false, single_byte: false, literals: Vec::new(), masks: [[0;16];4], pairs: 0, offset: 1 };
+            let mut farther = Self { entry, ci: false, word: false, single_byte: false, literals: Vec::new(), masks: [[0;16];4], pairs: 0, offset: 2 };
+            let mut fourth = Self { entry, ci: false, word: false, single_byte: false, literals: Vec::new(), masks: [[0;16];4], pairs: 0, offset: 3 };
             let mut pending = vec![(entry, Vec::new())];
             let mut budget = 96usize;
             while let Some((mut pc, mut first)) = pending.pop() {
@@ -270,7 +273,11 @@ impl Packed {
                 let (x,mid,y) = if self.ci {
                     (_mm256_and_si256(x,mask),_mm256_and_si256(mid,mask),_mm256_and_si256(y,mask))
                 } else { (x,mid,y) };
-                let ends = _mm256_and_si256(_mm256_shuffle_epi8(a,x), _mm256_shuffle_epi8(c,y));
+                let mut ends = _mm256_and_si256(_mm256_shuffle_epi8(a,x), _mm256_shuffle_epi8(c,y));
+                if !self.ci {
+                    let high = _mm256_and_si256(_mm256_srli_epi16(x, 4), mask);
+                    ends = _mm256_and_si256(ends, _mm256_shuffle_epi8(d, high));
+                }
                 _mm256_and_si256(ends, _mm256_shuffle_epi8(b,mid))
             } else {
                 _mm256_and_si256(test(x,a,b), test(y,c,d))
@@ -284,13 +291,19 @@ impl Packed {
                     while candidates != 0 {
                         fuel = fuel.checked_sub(1)?;
                         let lit = &self.literals[candidates.trailing_zeros() as usize];
-                        let matched = if self.ci {
-                            h[i..].get(..lit.len()).is_some_and(|s| s.eq_ignore_ascii_case(lit))
-                        } else { h[i..].starts_with(lit) };
-                        if matched && (!self.word || (exec::look(Look::Word,h,i) && exec::look(Look::Word,h,i+lit.len()))) {
+                        candidates &= candidates - 1;
+                        if !TRIPLE {
+                            if lit.len() > 2 && !h[i+2..].starts_with(&lit[2..]) { continue; }
+                            if exec::look(Look::Word, h, i) && exec::look(Look::Word, h, i + lit.len()) {
+                                return Some(true);
+                            }
+                        } else if self.ci {
+                            if h[i..].get(..lit.len()).is_some_and(|s| s.eq_ignore_ascii_case(lit)) {
+                                return Some(true);
+                            }
+                        } else if h[i..].starts_with(lit) {
                             return Some(true);
                         }
-                        candidates &= candidates-1;
                     }
                     lanes &= lanes - 1;
                     continue;
@@ -303,7 +316,7 @@ impl Packed {
                 lanes &= lanes - 1;
             }
             if pos == h.len() - 32 - self.offset {
-                if DIRECT && !TRIPLE && self.literals.iter().any(|l| l == &h[h.len()-1..]) {
+                if DIRECT && !TRIPLE && self.single_byte && self.literals.iter().any(|l| l == &h[h.len()-1..]) {
                     return Some(exec::look(Look::Word,h,h.len()-1) && exec::look(Look::Word,h,h.len()));
                 }
                 return Some(false);

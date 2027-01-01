@@ -59,6 +59,12 @@ check 0 still_secret
 echo "" > $T/.gitignore; settle
 check 1 still_secret
 check 1 secret_token
+echo "ignored/" > $T/.gitignore; settle
+check 0 secret_token
+echo "!ignored/" > $T/.rgignore; settle
+check 1 secret_token
+rm $T/.rgignore; settle
+check 0 secret_token
 mkdir $T/bulk
 i=0; while [ $i -lt 2500 ]; do echo "bulk_file_$i common_bulk" > $T/bulk/f$i.txt; i=$((i+1)); done
 sleep 2

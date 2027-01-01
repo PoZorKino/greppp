@@ -122,26 +122,21 @@ pub fn find(target: &Path) -> Option<PathBuf> {
 
 const BUILDING: &str = "building";
 
-pub fn building(root: &Path) -> bool {
-    let dir = store_dir(root);
-    if let Ok(f) = File::options().read(true).write(true).open(dir.join("write.lock")) {
-        if f.try_lock().is_err() {
-            return true;
-        }
-    }
-    std::fs::metadata(dir.join(BUILDING))
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| SystemTime::now().duration_since(t).ok())
-        .map(|age| age < Duration::from_secs(30))
-        .unwrap_or(false)
-}
-
-pub fn mark_building(root: &Path) -> Result<()> {
+pub fn claim_build(root: &Path) -> Result<bool> {
     let dir = store_dir(root);
     std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join(BUILDING), b"")?;
-    Ok(())
+    let lock = lock_file(&dir.join("write.lock"))?;
+    if lock.try_lock().is_err() || dir.join("MANIFEST").is_file() {
+        return Ok(false);
+    }
+    let marker = dir.join(BUILDING);
+    if std::fs::metadata(&marker).and_then(|m| m.modified()).ok()
+        .and_then(|t| t.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(30))
+    {
+        return Ok(false);
+    }
+    std::fs::write(marker, b"")?;
+    Ok(true)
 }
 
 pub fn clear_building(root: &Path) {
@@ -379,7 +374,7 @@ impl Store {
         let mut store = Store { dir, cfg, segs: Vec::new() };
         store.reload()?;
         let write = if parts > 1 {
-            store.merge_locked()?
+            store.merge_locked(0)?
         } else {
             let s = &store.segs[0];
             seg::WriteStats { bytes: s.len() as u64, trigrams: s.ntri, postings: 0 }
@@ -456,43 +451,38 @@ impl Store {
     pub fn commit(&mut self, b: &mut Builder) -> Result<()> {
         let lock = lock_file(&self.dir.join("write.lock"))?;
         lock.lock()?;
-        self.reload()?;
         let name = next_name(&self.dir);
         seg::write_builders(&self.dir.join(&name), std::slice::from_mut(b))?;
         let mut names = read_manifest(&self.dir)?;
         names.push(name);
         write_manifest(&self.dir, &names)?;
         self.reload()?;
-        if self.should_merge() {
-            self.merge_locked()?;
+        let base = self.segs[0].ndocs;
+        let delta: usize = self.segs[1..].iter().map(|s| s.ndocs).sum();
+        if delta > (base / 10).max(2000) {
+            self.merge_locked(0)?;
+        } else if self.segs.len() > 8 {
+            self.merge_locked(1)?;
         }
         self.gc();
         Ok(())
     }
 
-    fn should_merge(&self) -> bool {
-        if self.segs.len() < 2 {
-            return false;
-        }
-        let base = self.segs[0].ndocs;
-        let delta: usize = self.segs[1..].iter().map(|s| s.ndocs).sum();
-        self.segs.len() > 8 || delta > (base / 10).max(2000)
-    }
-
-    fn merge_locked(&mut self) -> Result<seg::WriteStats> {
-        let n = self.segs.len();
+    fn merge_locked(&mut self, first: usize) -> Result<seg::WriteStats> {
+        let segs = &self.segs[first..];
+        let n = segs.len();
         let mut keep: Vec<Vec<bool>> = vec![Vec::new(); n];
-        let mut shadow: HashSet<String> = HashSet::new();
+        let mut shadow: HashSet<&str> = HashSet::new();
         for si in (0..n).rev() {
-            let s = &self.segs[si];
+            let s = &segs[si];
             let mut k = vec![false; s.ndocs];
             for id in 0..s.ndocs as u32 {
                 let d = s.doc(id);
-                k[id as usize] = d.flag != DELETED && !shadow.contains(d.path);
+                k[id as usize] = (first > 0 || d.flag != DELETED) && !shadow.contains(d.path);
             }
             if si > 0 {
                 for id in 0..s.ndocs as u32 {
-                    shadow.insert(s.doc(id).path.to_string());
+                    shadow.insert(s.doc(id).path);
                 }
             }
             keep[si] = k;
@@ -500,7 +490,7 @@ impl Store {
 
         let mut docs: Vec<Doc> = Vec::new();
         let mut maps: Vec<Vec<u32>> = Vec::with_capacity(n);
-        for (si, s) in self.segs.iter().enumerate() {
+        for (si, s) in segs.iter().enumerate() {
             let mut m = vec![u32::MAX; s.ndocs];
             for id in 0..s.ndocs as u32 {
                 if keep[si][id as usize] {
@@ -512,11 +502,10 @@ impl Store {
             maps.push(m);
         }
 
-        let mut tris: Vec<u32> = self.segs.iter().flat_map(|s| (0..s.ntri).map(move |i| s.trigram_at(i))).collect();
+        let mut tris: Vec<u32> = segs.iter().flat_map(|s| (0..s.ntri).map(move |i| s.trigram_at(i))).collect();
         tris.push(seg::SKIP_KEY);
         tris.sort_unstable();
         tris.dedup();
-        let segs = &self.segs;
         let maps = &maps;
         let encode = |ts: &[u32]| {
             let mut cur: Vec<usize> = segs.iter().map(|s| s.lower_bound(ts[0])).collect();
@@ -555,7 +544,10 @@ impl Store {
         let name = next_name(&self.dir);
         let refs: Vec<&Doc> = docs.iter().collect();
         let stats = seg::write_encoded(&self.dir.join(&name), &refs, chunks)?;
-        write_manifest(&self.dir, &[name])?;
+        let mut manifest = read_manifest(&self.dir)?;
+        manifest.truncate(first);
+        manifest.push(name);
+        write_manifest(&self.dir, &manifest)?;
         self.reload()?;
         Ok(stats)
     }
@@ -714,6 +706,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn small_merges_keep_the_base_and_hide_removed_files() {
+        let dir = std::env::temp_dir().join(format!("gpp-compact-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = Config::new(dir.clone());
+        let doc = |path: &str, flag| Doc { path: path.into(), flag, size: 5, mtime: 0 };
+        let mut base = Builder::default();
+        for path in ["keep", "gone", "edited", "binary"] {
+            base.add(doc(path, seg::LIVE), &[1]);
+        }
+        seg::write_builders(&dir.join("seg-0000000001.gpp"), &mut [base]).unwrap();
+        write_manifest(&dir, &["seg-0000000001.gpp".into()]).unwrap();
+        let mut store = Store { segs: load_segs(&dir).unwrap(), dir: dir.clone(), cfg };
+        for n in 0..15 {
+            let mut b = Builder::default();
+            if n == 0 {
+                b.add(Doc::tombstone("gone".into()), &[]);
+                b.add(doc("binary", seg::SKIPPED), &[]);
+            }
+            b.add(doc("edited", seg::LIVE), &[2 + n]);
+            store.commit(&mut b).unwrap();
+        }
+        assert_eq!(read_manifest(&dir).unwrap()[0], "seg-0000000001.gpp");
+        assert_eq!(store.segs.len(), 2);
+        for pass in 0..2 {
+            assert_eq!(store.live_files(), 2);
+            assert!(!store.live().contains_key("gone"));
+            let candidates = |tri, binary| crate::search::indexed_candidates(
+                &store, &crate::plan::Query::Tri(tri), &dir, binary,
+            );
+            assert_eq!(candidates(1, false), [dir.join("keep")]);
+            assert!(candidates(2, false).is_empty());
+            assert_eq!(candidates(16, false), [dir.join("edited")]);
+            assert_eq!(candidates(17, true), [dir.join("binary")]);
+            if pass == 0 {
+                store.merge_locked(0).unwrap();
+                assert_eq!(store.segs.len(), 1);
+            }
+        }
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn apply_paths_matches_a_full_rescan() {
         let base = std::env::temp_dir().join(format!("gpp-apply-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -727,7 +762,10 @@ mod tests {
         std::fs::write(root.join("gone/b.txt"), "gone_b").unwrap();
         std::env::set_var("GPP_INDEX_DIR", base.join("idx"));
         let root = crate::store::canon(&root).unwrap();
+        let claims = (0..8).into_par_iter().filter(|_| claim_build(&root).unwrap()).count();
+        assert_eq!(claims, 1);
         let (mut st, _) = Store::build(Config::new(root.clone()), 64 << 20).unwrap();
+        assert!(!claim_build(&root).unwrap());
 
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(root.join("edit.txt"), "new_text_longer").unwrap();

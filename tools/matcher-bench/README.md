@@ -2,6 +2,29 @@
 
 See [the combined 228-case run](race-results.md) for the latest full, VM and mixed measurements and [per-pattern timings](race-results.tsv).
 
+## Reproduce all 228 comparisons
+
+From the repository root, generate the four inputs once and keep them for subsequent runs. The repository files use about 5 GiB of disk space combined. Compare the hashes with [full repository inputs](full-results.md) and [mixed input](wide-results.md).
+
+~~~sh
+set -e
+suite=tools/matcher-bench
+corpora=target/matcher-corpora
+mkdir -p "$corpora"
+for repo in FFmpeg linux chromium; do
+    python3 "$suite/corpus.py" --all-text "$HOME/bench/$repo" > "$corpora/$repo"
+done
+python3 "$suite/mixed.py" > "$corpora/mixed"
+sha256sum "$corpora/FFmpeg" "$corpora/linux" "$corpora/chromium" "$corpora/mixed"
+cargo build --release --locked --manifest-path "$suite/Cargo.toml"
+python3 "$suite/race.py" --bench "$suite/target/release/matcher-bench" \
+    --corpora "$corpora" --output target/race.tsv
+~~~
+
+The runner executes full and VM suites with three passes and six concurrent patterns per repository, then the mixed suite with five passes and one worker. It verifies all IDs and patterns against `race-results.tsv` and sorts the rows by corpus, suite and numeric ID. It reports every speedup at or below 1.000×, counting only ratios above 1.000× as wins. The matcher writes VM call counts and mixed compilation timings to standard error.
+
+## Individual measurements
+
 For single-worker and multithreaded counts (`-c`) and single-worker numbered output (`-n`) on a 774 MiB Linux source file, see [large-file results and reproduction](large-results.md). The [follow-up on Chromium and Linux](large-results.md#follow-up-on-chromium-and-linux) compares single-worker performance before and after the numbered output and anchored matching changes.
 
 Run this from the repository root with a path to a text file.
@@ -89,3 +112,18 @@ python3 "$suite/stress.py"
 The wide mode uses the full mode's line comparison and optional IDs. Standard error contains each pattern ID and the median of nine warm gpp compilation times in nanoseconds. This excludes destruction and deferred DFA state construction. Matching includes deferred work after the 4,096-line warm-up. The CLI script checks byte-for-byte output first, then rotates tool order and reports median milliseconds across nine processes per tool in gpp, rg, grep order. The timed commands write to a real temporary file because a null device may allow early exit. The stress script enforces a ten-second per-case timeout and checks exact stdout and exit status.
 
 See [mixed benchmark results](wide-results.md) for remaining losses, compile times and memory measurements.
+
+## One-worker CLI comparison
+
+See [recorded timings](single-results.tsv) for the run against `87f038e`. Save the earlier release binary as `target/gpp-before` before rebuilding. Generate the full Chromium text corpus and the 774 MiB Linux sample with the same generators used in the [large-file benchmarks](large-results.md).
+
+~~~sh
+cargo build --release --locked
+suite=tools/matcher-bench
+python3 "$suite/corpus.py" "$HOME/bench/chromium" --all-text > target/chromium.txt
+PYTHONPATH="$suite" python3 -c 'from pathlib import Path; from large import corpus; corpus(Path.home() / "bench/linux", Path("target/kernel.txt"))'
+python3 "$suite/single.py" --chromium target/chromium.txt --linux target/kernel.txt \
+    --before target/gpp-before --gpp target/release/gpp --runs 3 > target/single.tsv
+~~~
+
+Each pattern runs with both `-c` and `-n`. One warm-up compares stdout byte for byte and checks exit statuses. Timed runs rotate program order and write to regular temporary files. The TSV reports median wall and child CPU time in milliseconds. Both gpp builds use one worker with the daemon disabled. Cache state and the filesystem used for input and temporary output can affect the measurements.

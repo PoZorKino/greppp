@@ -418,7 +418,11 @@ fn search_target(
         if out.o.heading || out.o.before + out.o.after > 0 {
             full.sort();
         }
-        full.par_iter().for_each(|p| out.search(m, Src::File(p)));
+        if full.len() <= 1 {
+            full.iter().for_each(|p| out.search(m, Src::File(p)));
+        } else {
+            full.par_iter().for_each(|p| out.search(m, Src::File(p)));
+        }
     }
 
     if args.stats {
@@ -546,15 +550,15 @@ pub(crate) fn background_index(dir: &Path) -> String {
     if dir.parent().is_none() || home.as_deref() == Some(dir) {
         return format!("not indexing {} automatically, it's too big. run `gpp index {}` if you want it", dir.display(), dir.display());
     }
-    if store::building(dir) {
-        return format!("still indexing {} in the background", dir.display());
-    }
-    if let Err(e) = store::mark_building(dir) {
-        return format!("couldn't start indexing: {e}");
-    }
     let Ok(exe) = std::env::current_exe() else { return "couldn't find own binary to index with".into() };
+    match store::claim_build(dir) {
+        Ok(true) => {}
+        Ok(false) => return format!("already indexing {} in the background", dir.display()),
+        Err(e) => return format!("couldn't start indexing: {e}"),
+    }
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("index")
+        .arg("--background")
         .arg(dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

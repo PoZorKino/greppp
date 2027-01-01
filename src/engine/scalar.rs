@@ -43,7 +43,12 @@ impl Run {
         let lead = self.lead.as_ref().unwrap();
         let mut i = 0;
         let mut count = 0;
-        while let Some(at) = lead.find(h, i) {
+        let next_lead = |from: usize| match lead.width {
+            0 => memchr::memchr(lead.low, &h[from..]).map(|n| n + from),
+            1 => memchr::memchr2(lead.low, lead.low + 1, &h[from..]).map(|n| n + from),
+            _ => lead.find(h, from),
+        };
+        while let Some(at) = next_lead(i) {
             if at != i { count = 0; }
             match decode(h, at) {
                 Some((c, len)) if class::contains(ranges, c) => {

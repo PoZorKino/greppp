@@ -54,12 +54,41 @@ impl TriSet {
     }
 }
 
-pub fn threads() -> usize {
-    if let Some(n) = std::env::var("GPP_THREADS").ok().and_then(|v| v.parse().ok()) {
-        return n;
+static MAX_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+fn configured_threads() -> Option<usize> {
+    std::env::var("GPP_THREADS").ok()?.parse().ok().filter(|&n| n > 0)
+}
+
+pub fn background_threads() -> usize {
+    configured_threads().unwrap_or(2)
+}
+
+pub fn configure_pool() {
+    if let Some(n) = configured_threads() {
+        let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
     }
-    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    cores.clamp(4, 32)
+}
+
+pub fn background_priority() {
+    #[cfg(unix)]
+    unsafe {
+        extern "C" {
+            fn nice(inc: i32) -> i32;
+        }
+        nice(10);
+    }
+    let n = background_threads();
+    MAX_THREADS.store(n, Ordering::Relaxed);
+    let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
+}
+
+pub fn threads() -> usize {
+    let cap = MAX_THREADS.load(Ordering::Relaxed);
+    if cap > 0 { return cap; }
+    configured_threads().unwrap_or_else(|| {
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(4, 32)
+    })
 }
 
 pub fn rel_string(root: &Path, p: &Path) -> String {
@@ -83,6 +112,9 @@ pub fn mtime_of(m: &Metadata) -> i64 {
 pub fn walk_builder(cfg: &Config, start: &Path) -> WalkBuilder {
     let ni = cfg.no_ignore;
     let mut wb = WalkBuilder::new(start);
+    if !ni {
+        wb.add_custom_ignore_filename(".rgignore");
+    }
     wb.hidden(!cfg.hidden)
         .ignore(!ni)
         .git_ignore(!ni)

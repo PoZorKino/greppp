@@ -1,4 +1,4 @@
-use super::{class, exec::{decode, look, Inst, Prog}};
+use super::exec::{look, Inst, Prog};
 use std::rc::Rc;
 
 #[derive(Clone)]
@@ -31,17 +31,6 @@ pub(super) fn search(prog: &Prog, h: &[u8], start: usize, out: &mut [Option<usiz
                 if seen[t.pc] == pos { break; }
                 seen[t.pc] = pos;
                 let width = match &prog.insts[t.pc] {
-                    Inst::Byte(b) if h.get(pos) == Some(b) => 1,
-                    Inst::ByteCi(b) if h.get(pos).is_some_and(|x| x.to_ascii_lowercase() == *b) => 1,
-                    Inst::Class { ascii, ranges } => match decode(h, pos) {
-                        Some((b, 1)) if ascii[(b >> 6) as usize] & (1 << (b & 63)) != 0 => 1,
-                        Some((c, n)) if n > 1 && class::contains(ranges, c) => n,
-                        _ => break,
-                    },
-                    Inst::Any { nl } => match decode(h, pos) {
-                        Some((c, n)) if *nl || c != 10 => n,
-                        _ => break,
-                    },
                     Inst::Split(a, b) => {
                         stack.push(Thread { pc: *b, ..t.clone() });
                         t.pc = *a;
@@ -67,7 +56,10 @@ pub(super) fn search(prog: &Prog, h: &[u8], start: usize, out: &mut [Option<usiz
                         stack.clear();
                         break;
                     }
-                    _ => break,
+                    inst => match inst.consume(h, pos) {
+                        Some(width) => width,
+                        None => break,
+                    },
                 };
                 t.pc += 1;
                 t.wait = width - 1;

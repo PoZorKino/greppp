@@ -108,6 +108,8 @@ pub struct SearchArgs {
 #[derive(Parser)]
 #[command(name = "gpp index", about = "build or refresh the index for a folder")]
 struct IndexArgs {
+    #[arg(long, hide = true)]
+    background: bool,
     #[arg(default_value = ".")]
     dir: PathBuf,
     #[arg(long)]
@@ -129,6 +131,11 @@ struct DaemonArgs {
 }
 
 fn index_cmd(a: IndexArgs) -> anyhow::Result<i32> {
+    if a.background {
+        scan::background_priority();
+    } else {
+        scan::configure_pool();
+    }
     let mut root = crate::store::canon(&a.dir)?;
     if let Some(anc) = store::ancestor(&root) {
         eprintln!(
@@ -285,6 +292,9 @@ fn main() {
         if store::ensure_daemon() && std::io::stderr().is_terminal() {
             eprintln!("gpp: started the background daemon so indexes stay live (GPP_NO_DAEMON=1 to stop that)");
         }
+    }
+    if !matches!(first, "daemon" | "index" | "--help" | "-h" | "--version" | "-V" | "") {
+        scan::configure_pool();
     }
     let result = match first {
         "index" => index_cmd(sub("gpp index", &args)),

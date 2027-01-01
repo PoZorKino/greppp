@@ -1,4 +1,4 @@
-use super::{folded_find, required, Literal, Node};
+use super::{folded_find, required, Literal, Look, Node};
 
 pub(super) enum Precheck {
     Skip,
@@ -6,7 +6,7 @@ pub(super) enum Precheck {
     Twice(u8),
     Both(u8, u8),
     Alternatives,
-    Pairs([u16; 4], Option<[u16; 4]>),
+    Pairs([u16; 4], Option<[u16; 4]>, Option<u8>),
 }
 
 fn required_count(n: &Node, byte: u8) -> usize {
@@ -47,13 +47,22 @@ impl Precheck {
             }
             return Self::Single;
         }
+        if dfa && matches!(node, Node::Concat(nodes)
+            if matches!(nodes.first(), Some(Node::Look(Look::StartLine | Look::StartText)))) {
+            return Self::Skip;
+        }
         if let Some(pairs) = pairs_for(lits) {
-            let other = if let Node::Concat(nodes) = node {
-                nodes.iter().filter_map(required).filter_map(|ls| pairs_for(&ls)).find(|p| *p != pairs)
+            let (other, end) = if let Node::Concat(nodes) = node {
+                let other = nodes.iter().filter_map(required).filter_map(|ls| pairs_for(&ls)).find(|p| *p != pairs);
+                let end = match nodes.last() {
+                    Some(Node::Lit { c, ci: false }) if c.is_ascii_punctuation() => Some(*c as u8),
+                    _ => None,
+                };
+                (other, end)
             } else {
-                None
+                (None, None)
             };
-            return Self::Pairs(pairs, other);
+            return Self::Pairs(pairs, other, end);
         }
         if !dfa { Self::Alternatives } else { Self::Skip }
     }
@@ -69,8 +78,9 @@ impl Precheck {
             Self::Both(a, b) => memchr::memchr(*a, hay).is_some() && memchr::memchr(*b, hay).is_some(),
             Self::Twice(b) => memchr::memchr_iter(*b, hay).nth(1).is_some(),
             Self::Alternatives => lits.iter().any(found),
-            Self::Pairs(pairs, other) => {
-                contains_pair(pairs, hay)
+            Self::Pairs(pairs, other, end) => {
+                end.is_none_or(|byte| memchr::memchr(byte, hay).is_some())
+                    && contains_pair(pairs, hay)
                     && other.as_ref().is_none_or(|extra| contains_pair(extra, hay))
                     && lits.iter().any(found)
             }
@@ -118,6 +128,19 @@ fn contains_pair(pairs: &[u16; 4], hay: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anchored_alternatives_use_dfa_boundaries() {
+        use super::super::{Flags, Regex};
+        for pattern in [r"^(?:INFO|WARN|DEBUG|ERROR)\s+", r"\A(?:cat|dog)\b", r"^\s*(?:abc|xyz)"] {
+            let re = Regex::new(pattern, Flags::default()).unwrap();
+            assert!(re.dfa.is_some() && matches!(re.precheck, Precheck::Skip));
+            for input in ["INFO ok", "WARN\u{2003}ok", "xERROR no", "x\nDEBUG yes", "cat", "π\ndog", "abc", "  xyz"] {
+                let h = input.as_bytes();
+                assert_eq!(re.is_match(h), re.find_at(h, 0).is_some(), "{pattern} {input:?}");
+            }
+        }
+    }
 
     #[test]
     fn pairs_cover_all_offsets() {

@@ -1,5 +1,18 @@
 # One large file, counts and numbered output
 
+## Single-worker comparison against 87f038e and ripgrep
+
+The [22 measured cases](single-results.tsv) use five patterns on Chromium and six on Linux, each with `-c` and `-n`. The inputs are the same combined text files described below. Each tool returned identical output bytes and exit status on the warm-up. The [benchmark](README.md#one-worker-cli-comparison) rotates the three programs and records median wall and CPU milliseconds over three timed runs. Both gpp builds used one worker and the daemon was disabled. Inputs and outputs were on tmpfs on the Ryzen 7 PRO 4750G with ripgrep 16.0.0. Other workloads were active. Treat small differences as inconclusive, particularly the Chromium `WebContents` count at 600 vs 605 ms.
+
+| Mode | Lower wall median vs 87f038e | Lower wall median vs rg | Median reduction vs 87f038e |
+|---|---:|---:|---:|
+| Count | 11/11 | 11/11 | 10.1% |
+| Numbered output | 10/11 | 11/11 | 15.4% |
+
+The largest reduction was for `[A-Z]{3,}_[0-9]+` on Linux, from 487 to 196 ms for counting and 596 to 335 ms for numbered output. Numbered Unicode matches on Linux went from 332 to 333 ms. This run covers single-file CLI searches. It excludes directory traversal, index lookups and the separate raw matcher suite.
+
+## Earlier Linux run
+
 On December 20, 2026, gpp had a lower median elapsed time than ripgrep on **11/11 multithreaded counts**, **9/11 single-worker counts** and **11/11 single-worker numbered searches**. All counts, numbered output bytes and exit statuses agreed. Small timing differences can change between runs.
 
 These CLI measurements include startup, mapping the file, searching and writing to a regular file on tmpfs. The [raw matcher benchmark](race-results.md) starts with previously split lines in memory. Parallel counting trades CPU time for latency.

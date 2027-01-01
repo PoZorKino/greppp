@@ -1,4 +1,4 @@
-use crate::engine::Regex;
+use crate::engine::{Regex, SearchMode};
 use std::io::Read;
 use std::path::Path;
 
@@ -124,26 +124,39 @@ fn matched_lines(o: &Opts, re: &Regex, d: &[u8], scan: Option<crate::engine::Lin
     if o.multiline {
         let limit = if o.invert { u64::MAX } else { limit };
         let mut pos = 0;
-        let mut prev_e = usize::MAX;
         let mut nmatch = 0u64;
+        let absolute = re.prog.starts_at_text() || o.invert && re.prog.has_text_start();
         while pos <= d.len() {
-            let Some((s, e)) = re.find_at(d, pos) else { break };
-            if s == d.len() && (s == e || d.is_empty() || d[d.len() - 1] == b'\n') {
+            let next = if absolute {
+                re.find_at(&d[pos..], 0).map(|(s, e)| (s + pos, e + pos))
+            } else {
+                re.find_at(d, pos)
+            };
+            let Some((s, e)) = next else { break };
+            if s == d.len() && (d.is_empty() || d.ends_with(b"\n")) {
                 break;
             }
-            let ls = line_start(d, s);
             let last = if e > s { e - 1 } else { s };
-            let le = line_end(d, last.min(d.len()));
+            let previous = out.last().map(|h: &Hit| h.end);
+            let le = previous.filter(|&end| last <= end).unwrap_or_else(|| line_end(d, last));
+            let ls = if previous.is_some_and(|end| s <= end + 1) { s } else { line_start(d, s) };
             match out.last_mut() {
-                Some(Hit { end, .. }) if ls <= *end + 1 || s == prev_e => *end = (*end).max(le),
+                Some(Hit { end, .. }) if ls <= *end + 1 => *end = le,
                 _ => out.push(Hit { start: ls, end: le }),
             }
-            prev_e = e;
             nmatch += 1;
             if nmatch >= limit {
                 break;
             }
-            pos = if e > s { e } else { next_char(d, e) };
+            pos = if o.invert && absolute {
+                le + 1
+            } else if e > s {
+                e
+            } else if absolute {
+                e + 1
+            } else {
+                next_char(d, e)
+            };
         }
         let limit = o.max_count.unwrap_or(u64::MAX);
         if o.invert {
@@ -263,6 +276,19 @@ fn visit_lines(
 
 fn count_block(o: &Opts, re: &Regex, data: &[u8]) -> Option<u64> {
     if !o.text && memchr::memchr(0, data).is_some() { return None; }
+    if o.max_count.is_none() {
+        if let Some((lines, _)) = re.boundary_counts(data, o.invert) {
+            return Some(lines);
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if !o.invert && o.max_count.is_none() && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("popcnt") {
+        if let Some(lit) = re.required_bytes() {
+            if let Some(n) = unsafe { literal_lines::<false>(re, data, lit, true, |_, _, _| {}) } {
+                return Some(n);
+            }
+        }
+    }
     let mut scan = re.line_scan(data);
     if o.invert && o.max_count.is_none() {
         if let Some(scan) = scan.as_mut() {
@@ -290,60 +316,18 @@ fn count_block(o: &Opts, re: &Regex, data: &[u8]) -> Option<u64> {
 const BLOCK: usize = 256 * 1024;
 
 fn count_large(o: &Opts, re: &Regex, data: &[u8]) -> Option<u64> {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use rayon::prelude::*;
 
-    let workers = crate::scan::threads().max(1);
-    if workers <= 1 {
-        let blocks = data.len().div_ceil(BLOCK);
-        return (0..blocks).map(|index| {
-            let Some((start, end)) = block_range(data, index) else { return Some(0) };
-            count_block(o, re, &data[start..end])
-        }).sum();
+    let blocks = data.len().div_ceil(BLOCK);
+    let count = |index| {
+        let Some((start, end)) = block_range(data, index) else { return Some(0) };
+        count_block(o, re, &data[start..end])
+    };
+    if crate::scan::threads() == 1 {
+        (0..blocks).map(count).sum()
+    } else {
+        (0..blocks).into_par_iter().map(count).sum()
     }
-    let chunk = BLOCK;
-    let chunks = data.len().div_ceil(chunk);
-    let workers = workers.min(chunks);
-    let next = AtomicUsize::new(0);
-    let aborted = AtomicBool::new(false);
-    let mut totals = vec![0u64; workers];
-    std::thread::scope(|s| {
-        for slot in &mut totals {
-            s.spawn(|| {
-                let mut sum = 0u64;
-                loop {
-                    if aborted.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    if index >= chunks {
-                        break;
-                    }
-                    let mut start = index * chunk;
-                    let mut end = (start + chunk).min(data.len());
-                    if start != 0 && data[start - 1] != b'\n' {
-                        let Some(i) = memchr::memchr(b'\n', &data[start..end]) else { continue };
-                        start += i + 1;
-                        if start == end { continue; }
-                    }
-                    if end < data.len() && data[end - 1] != b'\n' {
-                        end = (line_end(data, end) + 1).min(data.len());
-                    }
-                    match count_block(o, re, &data[start..end]) {
-                        Some(n) => sum += n,
-                        None => {
-                            aborted.store(true, Ordering::Relaxed);
-                            return;
-                        }
-                    }
-                }
-                *slot = sum;
-            });
-        }
-    });
-    if aborted.load(Ordering::Relaxed) {
-        return None;
-    }
-    Some(totals.into_iter().sum())
 }
 
 #[inline]
@@ -437,7 +421,7 @@ impl Printer<'_> {
         }
     }
 
-    fn spans(&mut self, line: &[u8], mut emit: impl FnMut(&mut Self, usize, usize, &[Option<usize>])) {
+    fn spans(&mut self, line: &[u8], terminated: bool, mut emit: impl FnMut(&mut Self, usize, usize, &[Option<usize>])) {
         if self.o.invert { return; }
         let mut pos = 0;
         let mut last_end: Option<usize> = None;
@@ -449,25 +433,32 @@ impl Printer<'_> {
         } else {
             &mut span[..]
         };
-        while pos <= line.len() {
+        let limit = line.len() + usize::from(terminated);
+        while pos < limit {
             for c in caps.iter_mut() {
                 *c = None;
             }
-            if !self.re.captures_at(line, pos, caps) {
+            let found = if pos < line.len() && line[pos] & 0xc0 == 0x80 {
+                self.re.captures_at_any(line, pos, caps)
+            } else {
+                self.re.captures_at(line, pos, caps)
+            };
+            if !found {
                 break;
             }
             let (s, e) = (caps[0].unwrap(), caps[1].unwrap());
+            if s >= limit { break; }
+            pos = if e > s { e } else { e + 1 };
             if s == e && last_end == Some(s) {
-                pos = next_char(line, s);
                 continue;
             }
             emit(self, s, e, caps);
             last_end = Some(e);
-            pos = if e > s { e } else { next_char(line, e) };
         }
     }
 
     fn piece(&mut self, line: &[u8], s: usize, e: usize, caps: &[Option<usize>]) {
+        if s == e && self.o.replace.is_none() { return; }
         if self.o.color {
             self.out.extend_from_slice(HIT.as_bytes());
         }
@@ -491,19 +482,18 @@ impl Printer<'_> {
         }
     }
 
-    fn render_region(&mut self, d: &[u8], start: usize, end: usize) -> Vec<(u64, Vec<u8>)> {
+    fn render_region(&mut self, d: &[u8], start: usize, end: usize, continued: bool) -> (Vec<(u64, Vec<u8>)>, bool) {
         let mut rows: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut caps = vec![None; self.re.slots()];
         let mut text = Vec::new();
         let mut shown = start;
+        let mut counted_to = start;
+        let mut first = 0u64;
         let mut pos = start;
-        let mut last_end: Option<usize> = None;
+        let mut last_end = continued.then_some(start);
         let split = |buf: &[u8], first: u64, rows: &mut Vec<(u64, Vec<u8>)>| {
-            let mut parts: Vec<&[u8]> = buf.split(|&b| b == b'\n').collect();
-            if parts.len() > 1 && parts.last().map(|l| l.is_empty()).unwrap_or(false) {
-                parts.pop();
-            }
-            for (k, l) in parts.into_iter().enumerate() {
+            let lines = buf.strip_suffix(b"\n").unwrap_or(buf);
+            for (k, l) in lines.split(|&b| b == b'\n').enumerate() {
                 rows.push((first + k as u64, l.to_vec()));
             }
         };
@@ -512,11 +502,11 @@ impl Printer<'_> {
             for c in caps.iter_mut() {
                 *c = None;
             }
-            if !self.re.captures_at(slice, pos, &mut caps) {
+            if !self.re.captures_at(d, pos, &mut caps) {
                 break;
             }
             let (s, e) = (caps[0].unwrap(), caps[1].unwrap());
-            if s > end || (s == e && s == d.len() && d.last() == Some(&b'\n')) {
+            if s > end || s == d.len() || e > slice.len() {
                 break;
             }
             if s == e && last_end == Some(s) {
@@ -525,7 +515,8 @@ impl Printer<'_> {
             }
             let raw = self.piece_raw(d, s, e, &caps);
             if self.o.only_matching {
-                let first = memchr::memchr_iter(b'\n', &d[start..s]).count() as u64;
+                first += memchr::memchr_iter(b'\n', &d[counted_to..s]).count() as u64;
+                counted_to = s;
                 for (k, part) in raw.split(|&b| b == b'\n').enumerate() {
                     if !part.is_empty() {
                         let mut row = Vec::with_capacity(part.len() + 16);
@@ -560,31 +551,32 @@ impl Printer<'_> {
             last_end = Some(e);
             pos = if e > s { e } else { next_char(slice, e) };
         }
-        if !self.o.only_matching {
-            if shown < end {
-                text.extend_from_slice(&d[shown..end]);
-            }
+        if self.o.only_matching && last_end.is_none() && end == d.len() && self.re.find_at(d, end).is_some() {
+            split(&d[start..end], 0, &mut rows);
+        } else if !self.o.only_matching {
+            text.extend_from_slice(&slice[shown..]);
             split(&text, 0, &mut rows);
         }
-        rows
+        let open = !self.o.only_matching && !text.ends_with(b"\n");
+        (rows, open)
     }
 
-    fn json_region(&mut self, d: &[u8], start: usize, end: usize, lineno: u64) -> usize {
+    fn json_region(&mut self, d: &[u8], start: usize, end: usize, lineno: u64, offset: u64, continued: bool) -> usize {
         let slice_end = if end < d.len() && d[end] == b'\n' { end + 1 } else { end.min(d.len()) };
         let region = &d[start..slice_end];
         let mut caps = vec![None; self.re.slots()];
         let mut matches = Vec::new();
         let mut pos = start;
-        let mut last_end: Option<usize> = None;
+        let mut last_end = continued.then_some(start);
         while pos <= end {
             for c in caps.iter_mut() {
                 *c = None;
             }
-            if !self.re.captures_at(&d[..slice_end], pos, &mut caps) {
+            if !self.re.captures_at(d, pos, &mut caps) {
                 break;
             }
             let (s, e) = (caps[0].unwrap(), caps[1].unwrap());
-            if s > end || (s == e && s == d.len() && d.last() == Some(&b'\n')) {
+            if s > end || s == d.len() || e > slice_end {
                 break;
             }
             if s == e && last_end == Some(s) {
@@ -607,7 +599,7 @@ impl Printer<'_> {
         o.extend_from_slice(b"},\"line_number\":");
         push_u64(o, lineno);
         o.extend_from_slice(b",\"absolute_offset\":");
-        push_u64(o, start as u64);
+        push_u64(o, offset);
         o.extend_from_slice(b",\"submatches\":[");
         for (k, (s, e)) in matches.into_iter().enumerate() {
             if k > 0 {
@@ -627,27 +619,46 @@ impl Printer<'_> {
     }
 
     fn line(&mut self, d: &[u8], ls: usize, le: usize, lineno: u64, is_match: bool) {
-        self.print_line(&d[ls..le], ls as u64, lineno, is_match);
+        self.print_line(&d[ls..(le + 1).min(d.len())], ls as u64, lineno, is_match);
     }
 
-    fn print_line(&mut self, line: &[u8], offset: u64, lineno: u64, is_match: bool) {
+    fn print_matches(&mut self, raw: &[u8], lineno: u64, fallback: bool) {
+        let line = raw.strip_suffix(b"\n").unwrap_or(raw);
+        let mut found = false;
+        self.spans(line, line.len() != raw.len(), |this, s, e, caps| {
+            found = true;
+            if s == e && this.re.mode == SearchMode::Anchored && this.o.replace.is_none() {
+                return;
+            }
+            this.header();
+            this.prefix(lineno, b':');
+            this.piece(line, s, e, caps);
+            this.out.push(b'\n');
+        });
+        if !found && fallback {
+            self.header();
+            self.prefix(lineno, b':');
+            self.out.extend_from_slice(line);
+            self.out.push(b'\n');
+        }
+    }
+
+    fn print_line(&mut self, raw: &[u8], offset: u64, lineno: u64, is_match: bool) {
         if self.o.json {
-            self.json_line(line, offset, lineno, is_match);
+            self.json_line(raw, offset, lineno, is_match);
             return;
         }
-        self.header();
         if is_match && self.o.only_matching && !self.o.invert {
-            self.spans(line, |this, s, e, caps| {
-                this.prefix(lineno, b':');
-                this.piece(line, s, e, caps);
-                this.out.push(b'\n');
-            });
+            self.print_matches(raw, lineno, true);
             return;
         }
+        let line = raw.strip_suffix(b"\n").unwrap_or(raw);
+        let terminated = line.len() != raw.len();
+        self.header();
         self.prefix(lineno, if is_match { b':' } else { b'-' });
         if is_match && (self.o.color || self.o.replace.is_some()) && !self.o.invert {
             let mut at = 0;
-            self.spans(line, |this, s, e, caps| {
+            self.spans(line, terminated, |this, s, e, caps| {
                 this.out.extend_from_slice(&line[at..s]);
                 this.piece(line, s, e, caps);
                 at = e;
@@ -679,7 +690,7 @@ impl Printer<'_> {
         self.out.extend_from_slice(format!("\"binary_offset\":null,\"stats\":{{\"searches\":1,\"searches_with_match\":1,\"bytes_searched\":{},\"matched_lines\":{}}}}}}}\n", bytes, matched_lines).as_bytes());
     }
 
-    fn json_line(&mut self, line: &[u8], off: u64, lineno: u64, is_match: bool) {
+    fn json_line(&mut self, raw: &[u8], off: u64, lineno: u64, is_match: bool) {
         self.out.extend_from_slice(if is_match { b"{\"type\":\"match\",\"data\":{" } else { b"{\"type\":\"context\",\"data\":{" });
         if let Some(p) = self.path {
             self.out.extend_from_slice(b"\"path\":{\"text\":");
@@ -687,9 +698,9 @@ impl Printer<'_> {
             self.out.extend_from_slice(b"},");
         }
         self.out.extend_from_slice(b"\"lines\":{\"text\":");
-        self.out.push(b'"');
-        json_escape(&mut self.out, line);
-        self.out.extend_from_slice(b"\\n\"");
+        json_str(&mut self.out, raw);
+        let line = raw.strip_suffix(b"\n").unwrap_or(raw);
+        let terminated = line.len() != raw.len();
         self.out.extend_from_slice(b"},\"line_number\":");
         push_u64(&mut self.out, lineno);
         self.out.extend_from_slice(b",\"absolute_offset\":");
@@ -697,7 +708,7 @@ impl Printer<'_> {
         self.out.extend_from_slice(b",\"submatches\":[");
         if is_match {
             let mut k = 0;
-            self.spans(line, |this, s, e, _| {
+            self.spans(line, terminated, |this, s, e, _| {
                 if k > 0 {
                     this.out.push(b',');
                 }
@@ -734,7 +745,7 @@ pub fn count_file(o: &Opts, re: &Regex, path: &Path) -> Option<u64> {
             return None;
         }
     }
-    let workers = crate::scan::threads().max(1);
+    let workers = crate::scan::threads().min(len.div_ceil(2 << 20));
     if workers <= 1 {
         return None;
     }
@@ -855,7 +866,9 @@ pub fn count_output(o: &Opts, path: Option<&[u8]>, n: u64) -> (Vec<u8>, bool) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,popcnt")]
-unsafe fn numbered_literal(p: &mut Printer<'_>, data: &[u8], lit: &[u8]) -> Option<()> {
+unsafe fn literal_lines<const NUMBERED: bool>(
+    re: &Regex, data: &[u8], lit: &[u8], text: bool, mut emit: impl FnMut(usize, usize, u64),
+) -> Option<u64> {
     use std::arch::x86_64::*;
 
     let pair = memchr::arch::all::packedpair::Pair::new(lit)?;
@@ -865,48 +878,67 @@ unsafe fn numbered_literal(p: &mut Printer<'_>, data: &[u8], lit: &[u8]) -> Opti
     let right = _mm256_set1_epi8(lit[b] as i8);
     let lf = _mm256_set1_epi8(b'\n' as i8);
     let mut lineno = 1u64;
-    let mut resume = 0;
     let mut at = 0;
-    let text = p.o.text;
+    let mut resume = 0;
+    let mut count = 0;
     let mut candidate = |i: usize, number: u64, resume: &mut usize| {
         if i < *resume || i < a || !data[i-a..].starts_with(lit) { return; }
         let start = line_start(data, i);
         let end = line_end(data, i);
         *resume = end + 1;
-        if p.re.matches_literal_line(&data[start..end]) {
-            p.line(data, start, end, number, true);
+        if re.matches_literal_line(&data[start..end]) {
+            count += 1;
+            emit(start, end, number);
         }
     };
-    while data.len() - at >= 32 + b - a {
-        let x = _mm256_loadu_si256(data[at..].as_ptr().cast());
-        let y = _mm256_loadu_si256(data[at+b-a..].as_ptr().cast());
-        let pair = _mm256_and_si256(_mm256_cmpeq_epi8(x, left), _mm256_cmpeq_epi8(y, right));
-        let mut hits = _mm256_movemask_epi8(pair) as u32;
-        let lines = _mm256_movemask_epi8(_mm256_cmpeq_epi8(x, lf)) as u32;
-        if !text && _mm256_movemask_epi8(_mm256_cmpeq_epi8(x, _mm256_setzero_si256())) != 0 {
+    let mask = |x, y| {
+        _mm256_movemask_epi8(x) as u32 as u64 | ((_mm256_movemask_epi8(y) as u64) << 32)
+    };
+    let check = |x, y| _mm256_and_si256(_mm256_cmpeq_epi8(x, left), _mm256_cmpeq_epi8(y, right));
+    while data.len() - at >= 64 + b - a {
+        if let Some(next) = data.get(at + 512) {
+            _mm_prefetch((next as *const u8).cast(), _MM_HINT_T0);
+        }
+        let ptr = data.as_ptr().add(at);
+        let x = _mm256_loadu_si256(ptr.cast());
+        let y = _mm256_loadu_si256(ptr.add(32).cast());
+        let first = check(x, _mm256_loadu_si256(ptr.add(b - a).cast()));
+        let second = check(y, _mm256_loadu_si256(ptr.add(32 + b - a).cast()));
+        if !text && _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_min_epu8(x, y), _mm256_setzero_si256())) != 0 {
             return None;
         }
-        while hits != 0 && at + 32 > resume {
-            let k = hits.trailing_zeros();
-            candidate(at + k as usize, lineno + (lines & ((1 << k) - 1)).count_ones() as u64, &mut resume);
-            hits &= hits - 1;
+        let lines = if NUMBERED { mask(_mm256_cmpeq_epi8(x, lf), _mm256_cmpeq_epi8(y, lf)) } else { 0 };
+        if _mm256_movemask_epi8(_mm256_or_si256(first, second)) != 0 {
+            let mut hits = mask(first, second);
+            while hits != 0 && at + 64 > resume {
+                let k = hits.trailing_zeros();
+                candidate(at + k as usize, lineno + (lines & ((1 << k) - 1)).count_ones() as u64, &mut resume);
+                hits &= hits - 1;
+            }
+            if !NUMBERED && text && resume > at + 64 {
+                at = resume.min(data.len());
+                continue;
+            }
         }
         lineno += lines.count_ones() as u64;
-        at += 32;
+        at += 64;
     }
     for i in at..data.len() {
         if !text && data[i] == 0 { return None; }
         if data[i] == lit[a] { candidate(i, lineno, &mut resume); }
         lineno += (data[i] == b'\n') as u64;
     }
-    Some(())
+    Some(count)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,popcnt")]
-unsafe fn numbered_pair(p: &mut Printer<'_>, data: &[u8], [a, aw]: [u8; 2], [b, bw]: [u8; 2], ascii: bool) -> Option<()> {
+unsafe fn numbered_pair(p: &mut Printer<'_>, data: &[u8], pair: &crate::engine::RangePair) -> Option<()> {
     use std::arch::x86_64::*;
 
+    let [a, aw] = pair.first;
+    let [b, bw] = pair.second;
+    let ascii = pair.ascii;
     let va = _mm256_set1_epi8(a as i8);
     let vaw = _mm256_set1_epi8(aw as i8);
     let vb = _mm256_set1_epi8(b as i8);
@@ -918,11 +950,11 @@ unsafe fn numbered_pair(p: &mut Printer<'_>, data: &[u8], [a, aw]: [u8; 2], [b, 
     let mut at = 0;
     let text = p.o.text;
     let mut candidate = |i: usize, number: u64, resume: &mut usize| {
-        if i < *resume { return; }
+        if i < *resume || !pair.accepts(data, i) { return; }
         let start = line_start(data, i);
         let end = line_end(data, i);
         *resume = end + 1;
-        if p.re.is_match(&data[start..end]) {
+        if pair.exact() || p.re.is_match(&data[start..end]) {
             p.line(data, start, end, number, true);
         }
     };
@@ -962,11 +994,13 @@ fn print_blocks(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> Optio
     #[cfg(target_arch = "x86_64")]
     if o.line_number && !o.invert && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("popcnt") {
         if let Some(lit) = re.required_bytes() {
-            unsafe { numbered_literal(&mut p, data, lit)?; }
+            unsafe {
+                literal_lines::<true>(re, data, lit, o.text, |start, end, n| p.line(data, start, end, n, true))?;
+            }
             return Some((p.out, p.header_done));
         }
-        if let Some((a, b, ascii)) = re.required_pair() {
-            unsafe { numbered_pair(&mut p, data, a, b, ascii)?; }
+        if let Some(pair) = re.required_pair() {
+            unsafe { numbered_pair(&mut p, data, pair)?; }
             return Some((p.out, p.header_done));
         }
     }
@@ -1121,13 +1155,16 @@ fn early_match(o: &Opts, re: &Regex, data: &[u8]) -> Option<bool> {
 }
 
 pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8>, bool) {
-    if o.multiline && !re.multiline {
+    if o.multiline && re.mode == SearchMode::Line {
         let mut lo = o.clone();
         lo.multiline = false;
         return search(&lo, re, data, path);
     }
     if !o.text && memchr::memchr(0, &data[..data.len().min(CHUNK)]).is_some() {
         return (Vec::new(), false);
+    }
+    if re.mode == SearchMode::Anchored {
+        return stream::search_anchored(o, re, &data[..binary_cut(o, data)], path);
     }
     if (o.quiet || o.files_only) && !o.multiline && !o.invert && !o.json {
         if let Some(hit) = early_match(o, re, data) {
@@ -1167,6 +1204,11 @@ pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8
     };
     let d = &data[..binary_cut(o, data)];
     if count_only {
+        if o.max_count.is_none() {
+            if let Some((lines, _)) = re.boundary_counts(d, o.invert) {
+                return count_output(o, path, lines);
+            }
+        }
         return count_output(o, path, visit_lines(o, re, d, scan, first, |_| {}));
     }
     let quiet;
@@ -1176,9 +1218,14 @@ pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8
     } else {
         o
     };
-    let hits = matched_lines(options, re, d, scan, first);
+    let mut hits = matched_lines(options, re, d, scan, first);
     let hit = !hits.is_empty();
-    if o.quiet || !hit && !o.json {
+    if o.multiline && !o.invert && o.before > 0 && !o.count && !o.quiet && !o.files_only && !o.json
+        && d.ends_with(b"\n") && (o.max_count.is_none() || !hit && o.max_count != Some(0)) && re.find_at(d, d.len()).is_some()
+    {
+        hits.push(Hit { start: d.len(), end: d.len() });
+    }
+    if o.quiet || hits.is_empty() && !o.json {
         return (Vec::new(), hit);
     }
     let mut p = Printer { o, re, path, out: Vec::new(), header_done: false };
@@ -1189,18 +1236,22 @@ pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8
         let n = if o.multiline && !o.invert {
             let mut n = 0u64;
             let mut pos = 0;
+            let mut last_end = None;
             while pos <= d.len() {
                 let Some((s, e)) = re.find_at(d, pos) else { break };
                 if s == d.len() && (s == e || d.is_empty() || d[d.len() - 1] == b'\n') {
                     break;
                 }
-                n += 1;
+                if s != e || last_end != Some(s) {
+                    n += 1;
+                }
+                last_end = Some(e);
                 if o.max_count.map(|m| n >= m).unwrap_or(false) {
                     break;
                 }
                 pos = if e > s { e } else { next_char(d, e) };
             }
-            n
+            n.max(u64::from(hit))
         } else {
             hits.len() as u64
         };
@@ -1244,15 +1295,16 @@ pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8
             p.line(d, at, le, lineno, false);
             at = le + 1;
         }
+        if h.start == d.len() { break; }
         let mut at = h.start;
         if o.multiline && !o.invert && o.json {
             count(h.start, &mut lineno, &mut counted_to);
-            matched_lines += p.json_region(d, h.start, h.end, lineno);
+            matched_lines += p.json_region(d, h.start, h.end, lineno, h.start as u64, false);
             at = h.end + 1;
         } else if o.multiline && !o.invert && (o.only_matching || o.color || o.replace.is_some()) {
             count(h.start, &mut lineno, &mut counted_to);
             p.header();
-            for (k, text) in p.render_region(d, h.start, h.end) {
+            for (k, text) in p.render_region(d, h.start, h.end, false).0 {
                 p.prefix(lineno + k, b':');
                 p.out.extend_from_slice(&text);
                 p.out.push(b'\n');
@@ -1347,6 +1399,36 @@ mod tests {
     }
 
     #[test]
+    fn runs_around_a_separator_agree_with_vm() {
+        let mut data = vec![b'-'; BLOCK];
+        for offset in 0..64 {
+            data.extend(std::iter::repeat_n(b' ', offset));
+            data.extend_from_slice(b"\nAB_7 A_1 ABC_123\nAB\nC_123\n1:x 23:xyz\nAB_\n1\n");
+            data.extend_from_slice("ÉÉÉ_3\nX_Z X_A\n_7\n".as_bytes());
+        }
+        data.extend_from_slice(b"ABCDE_8");
+        for pattern in [
+            "[A-Z]{3,}_[0-9]+", "[0-9]{2,3}:[a-z]{3}", "[A-Z]_[A-Z]",
+            "[A-Z]{2,4}_[0-9]{2,}", r"\p{Lu}+_[0-9]+", "^[A-Z]{3,}_[0-9]+",
+        ] {
+            let re = Regex::new(pattern, Flags::default()).unwrap();
+            let mut expected = Vec::new();
+            let mut n = 0;
+            for (i, line) in data.split(|&b| b == b'\n').enumerate() {
+                if re.find_at(line, 0).is_some() {
+                    n += 1;
+                    expected.extend_from_slice(format!("{}:", i + 1).as_bytes());
+                    expected.extend_from_slice(line);
+                    expected.push(b'\n');
+                }
+            }
+            let o = Opts { line_number: true, ..Opts::default() };
+            assert_eq!(count_block(&o, &re, &data), Some(n), "{pattern}");
+            assert!(print_blocks(&o, &re, &data, None) == Some((expected, n > 0)), "{pattern}");
+        }
+    }
+
+    #[test]
     fn numbered_literals_in_every_lane() {
         let mut data = vec![b'x'; BLOCK];
         data.push(b'\n');
@@ -1369,6 +1451,64 @@ mod tests {
             let old = data[i];
             data[i] = 0;
             assert_eq!(search(&o, &re, &data, None), (Vec::new(), false));
+            data[i] = old;
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn literal_scan_agrees_with_vm_across_lanes_and_tails() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("popcnt") { return; }
+        for pattern in ["aaaa", "éé", "needle[0-9]", "0123456789abcdef0123456789abcdef"] {
+            let re = Regex::new(pattern, Flags::default()).unwrap();
+            let lit = re.required_bytes().unwrap();
+            for offset in 0..64 {
+                let mut data = vec![b'\n'; offset];
+                data.extend_from_slice(lit);
+                data.extend_from_slice(b"\xff\n");
+                data.extend_from_slice(lit);
+                data.extend_from_slice(lit);
+                data.extend_from_slice(b"7\n\n");
+                data.extend(std::iter::repeat_n(b'a', 129));
+                data.extend_from_slice(b"\nneedle\nneedle needle8\n");
+                data.extend_from_slice(lit);
+                data.push(b'9');
+                data.extend_from_slice(&lit[..lit.len() - 1]);
+                let mut expected = Vec::new();
+                let mut start = 0;
+                for (i, line) in data.split(|&b| b == b'\n').enumerate() {
+                    if re.find_at(line, 0).is_some() {
+                        expected.push((start, start + line.len(), i as u64 + 1));
+                    }
+                    start += line.len() + 1;
+                }
+                let mut got = Vec::new();
+                let printed = unsafe {
+                    literal_lines::<true>(&re, &data, lit, false, |s, e, n| got.push((s, e, n)))
+                };
+                let counted = unsafe { literal_lines::<false>(&re, &data, lit, true, |_, _, _| {}) };
+                assert_eq!(got, expected, "{pattern} at {offset}");
+                assert_eq!(printed, Some(expected.len() as u64));
+                assert_eq!(counted, printed);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn literal_scan_detects_nul_in_each_half_and_tail() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("popcnt") { return; }
+        let re = Regex::new("needle", Flags::default()).unwrap();
+        let lit = re.required_bytes().unwrap();
+        let mut data = [b'x'; 159];
+        data[..7].copy_from_slice(b"needle\n");
+        for i in 0..data.len() {
+            let old = data[i];
+            data[i] = 0;
+            let binary = unsafe { literal_lines::<true>(&re, &data, lit, false, |_, _, _| {}) };
+            let text = unsafe { literal_lines::<false>(&re, &data, lit, true, |_, _, _| {}) };
+            assert_eq!(binary, None, "NUL at {i}");
+            assert_eq!(text, Some(u64::from(i >= lit.len())), "NUL at {i}");
             data[i] = old;
         }
     }

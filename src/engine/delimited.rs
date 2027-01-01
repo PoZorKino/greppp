@@ -68,17 +68,24 @@ impl Delimited {
     }
 
     pub(super) fn search(&self, h: &[u8]) -> Option<bool> {
+        if let Self::Ordered(pieces) = self {
+            let Some(start) = pieces[0].find(h) else { return Some(false) };
+            let mut end = start + pieces[0].needle().len();
+            for piece in &pieces[1..] {
+                let pos = match piece.needle() {
+                    [byte] => memchr::memchr(*byte, &h[end..]),
+                    _ => piece.find(&h[end..]),
+                };
+                let Some(pos) = pos else { return Some(false) };
+                end += pos + piece.needle().len();
+            }
+            let span = &h[start..end];
+            if memchr::memchr(b'\n', span).is_some() { return None; }
+            if !span.is_ascii() { std::str::from_utf8(span).ok()?; }
+            return Some(true);
+        }
         if !matches!(self, Self::Fields { open: Some(_), .. }) && memchr::memchr(b'\n', h).is_some() {
             return None;
-        }
-        if let Self::Ordered(pieces) = self {
-            if !h.is_ascii() { return None; }
-            let mut rest = h;
-            for piece in pieces {
-                let Some(pos) = piece.find(rest) else { return Some(false) };
-                rest = &rest[pos + piece.needle().len()..];
-            }
-            return Some(true);
         }
         let Self::Fields { open, fields } = self else {
             let Self::Trailing { last, skip } = self else { unreachable!() };
@@ -123,6 +130,28 @@ impl Delimited {
                 i += n + 1;
             }
             return Some(true);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Flags, Regex};
+
+    #[test]
+    fn ordered_checks_utf8_and_newlines_between_literals() {
+        let re = Regex::new(r"for \(.*;.*;.*\)", Flags::default()).unwrap();
+        let matcher = super::Delimited::compile(&re.ast).unwrap();
+        assert_eq!(matcher.search("for (λ;🚀;β)".as_bytes()), Some(true));
+        assert_eq!(matcher.search(b"\xfffor (;;)\xff"), Some(true));
+        assert_eq!(matcher.search(b"for (;\xff;)"), None);
+        assert_eq!(matcher.search(b"for (;\n;)"), None);
+        assert_eq!(matcher.search("for (λ;β)".as_bytes()), Some(false));
+        for s in [
+            b"for (;\xff;)".as_slice(), b"\xfffor (;;)\xff", b"for (;\xff;)for (;;)",
+            b"for (;\n;)", b"for (;)\nfor (;;)", "for (λ;🚀;β)".as_bytes(),
+        ] {
+            assert_eq!(re.is_match(s), re.find_at(s, 0).is_some(), "{s:?}");
         }
     }
 }

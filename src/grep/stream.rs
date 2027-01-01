@@ -1,4 +1,5 @@
-use super::{count_output, file_output, search, transcode, visit_lines, Data, Opts, Printer, Regex, CHUNK};
+use super::{count_output, file_output, visit_lines, Hit, Opts, Printer, Regex, SearchMode, CHUNK};
+mod multiline;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 
@@ -12,21 +13,74 @@ struct Stream<'a> {
     number: u64,
     bytes: u64,
     hits: u64,
+    matches: u64,
+    replacement: Option<(u64, bool)>,
+    continued: bool,
 }
 
-impl Stream<'_> {
+fn limited_anchors(re: &Regex, data: &[u8], limit: u64, mut emit: impl FnMut(Hit)) -> (u64, u64) {
+    let mut lines = 0;
+    let mut consumed = 0;
+    let mut start = 0;
+    for raw in data.split_inclusive(|&b| b == b'\n') {
+        let line = raw.strip_suffix(b"\n").unwrap_or(raw);
+        let mut pos = 0;
+        while pos <= line.len() {
+            let Some((s, e)) = re.find_at(&line[pos..], 0) else { break };
+            if pos == 0 {
+                emit(Hit { start, end: start + line.len() });
+                lines += 1;
+            }
+            consumed += 1;
+            if consumed == limit { return (lines, consumed); }
+            pos += e + usize::from(s == e);
+        }
+        start += raw.len();
+    }
+    (lines, consumed)
+}
+
+impl<'a> Stream<'a> {
+    fn new(o: &'a Opts, re: &'a Regex, path: Option<&'a [u8]>) -> (Self, Opts) {
+        let mut opts = o.clone();
+        if (o.quiet || o.files_only) && o.max_count != Some(0) {
+            opts.max_count = Some(1);
+        }
+        let state = Self {
+            printer: Printer { o, re, path, out: Vec::new(), header_done: false },
+            before: VecDeque::new(),
+            after: 0,
+            last_printed: 0,
+            number: 1,
+            bytes: 0,
+            hits: 0,
+            matches: 0,
+            replacement: None,
+            continued: false,
+        };
+        (state, opts)
+    }
+
+    fn close_replacement(&mut self) {
+        if let Some((_, true)) = self.replacement.take() {
+            self.printer.out.push(b'\n');
+        }
+    }
+
     fn gap(&mut self, data: &[u8], mut offset: u64) {
+        if !data.is_empty() {
+            self.close_replacement();
+        }
         let o = self.printer.o;
         if o.before == 0 && self.after == 0 {
-            if o.line_number || o.json || o.after != 0 {
+            if o.line_number || o.json || o.after != 0 || o.only_matching {
                 self.number += memchr::memchr_iter(b'\n', data).count() as u64;
             }
             return;
         }
         for raw in data.split_inclusive(|&b| b == b'\n') {
-            let line = raw.strip_suffix(b"\n").unwrap_or(raw);
             if self.after != 0 {
-                self.printer.print_line(line, offset, self.number, false);
+                self.printer.print_line(raw, offset, self.number, false);
                 self.last_printed = self.number;
                 self.after -= 1;
             } else if o.before != 0 {
@@ -36,7 +90,7 @@ impl Stream<'_> {
                     Vec::new()
                 };
                 buf.clear();
-                buf.extend_from_slice(line);
+                buf.extend_from_slice(raw);
                 self.before.push_back((offset, buf));
             }
             self.number += 1;
@@ -44,7 +98,7 @@ impl Stream<'_> {
         }
     }
 
-    fn matched(&mut self, line: &[u8], offset: u64) {
+    fn print_before(&mut self) {
         let o = self.printer.o;
         let first = self.number - self.before.len() as u64;
         if self.last_printed == 0 && o.json {
@@ -57,7 +111,17 @@ impl Stream<'_> {
         for (i, (off, text)) in self.before.drain(..).enumerate() {
             self.printer.print_line(&text, off, first + i as u64, false);
         }
-        self.printer.print_line(line, offset, self.number, true);
+    }
+
+    fn matched(&mut self, line: &[u8], offset: u64) {
+        let o = self.printer.o;
+        self.print_before();
+        if self.printer.re.mode == SearchMode::Anchored && o.only_matching && !o.invert && !o.json {
+            let adjacent = self.last_printed != 0 && self.last_printed + 1 == self.number && self.after == o.after;
+            self.printer.print_matches(line, self.number, !adjacent);
+        } else {
+            self.printer.print_line(line, offset, self.number, true);
+        }
         self.last_printed = self.number;
         self.number += 1;
         self.after = o.after;
@@ -67,27 +131,93 @@ impl Stream<'_> {
     fn block(&mut self, opts: &mut Opts, data: &[u8]) -> bool {
         let summary = opts.quiet || opts.files_only || opts.count;
         let re = self.printer.re;
-        let mut scan = re.line_scan(data);
-        let first = scan.as_mut().and_then(|s| s.next_at(data, 0));
-        let mut at = 0;
-        let n = visit_lines(opts, re, data, scan, first, |h| {
-            if !summary {
-                self.gap(&data[at..h.start], self.bytes + at as u64);
-                self.matched(&data[h.start..h.end], self.bytes + h.start as u64);
-                at = (h.end + 1).min(data.len());
+        let count = opts.count && !opts.quiet && !opts.files_only;
+        if count && opts.max_count.is_none() {
+            if let Some((lines, matches)) = re.boundary_counts(data, opts.invert) {
+                self.hits += lines;
+                self.matches += matches;
+                return false;
             }
-        });
-        if !summary {
-            self.gap(&data[at..], self.bytes + at as u64);
         }
-        self.bytes += data.len() as u64;
+        let count_spans = count && !opts.invert && re.count_spans();
+        let mut at = 0;
+        let emit = |h: Hit| {
+            if count_spans {
+                let mut matches = 0;
+                self.printer.spans(&data[h.start..h.end], h.end < data.len(), |_, _, _, _| matches += 1);
+                self.matches += matches;
+            } else if !summary {
+                self.gap(&data[at..h.start], self.bytes + at as u64);
+                at = (h.end + 1).min(data.len());
+                self.matched(&data[h.start..at], self.bytes + h.start as u64);
+            }
+        };
+        let (n, consumed) = match opts.max_count {
+            Some(limit) if limit > 1 && !opts.invert && re.mode == SearchMode::Anchored => {
+                limited_anchors(re, data, limit, emit)
+            }
+            _ => {
+                let mut scan = re.line_scan(data);
+                let first = scan.as_mut().and_then(|s| s.next_at(data, 0));
+                let n = visit_lines(opts, re, data, scan, first, emit);
+                (n, n)
+            }
+        };
         self.hits += n;
-        if let Some(left) = &mut opts.max_count {
-            *left -= n;
-            return *left == 0 && self.after == 0;
+        if !count_spans {
+            self.matches += n;
         }
-        false
+        let limited = opts.max_count == Some(consumed);
+        if let Some(left) = &mut opts.max_count {
+            *left -= consumed;
+        }
+        if !summary {
+            let end = if !limited {
+                data.len()
+            } else if self.after == 0 {
+                at
+            } else {
+                memchr::memchr_iter(b'\n', &data[at..]).nth(self.after - 1)
+                    .map_or(data.len(), |i| at + i + 1)
+            };
+            self.gap(&data[at..end], self.bytes + at as u64);
+            self.bytes += end as u64;
+        }
+        limited && self.after == 0
     }
+
+    fn finish(&mut self, limited: bool) -> bool {
+        self.close_replacement();
+        let o = self.printer.o;
+        let hit = self.hits != 0;
+        if o.quiet {
+            return hit;
+        }
+        if o.files_only {
+            if hit {
+                self.printer.out = file_output(o, self.printer.path);
+            }
+        } else if o.count {
+            self.printer.out = count_output(o, self.printer.path, self.matches.max(u64::from(hit))).0;
+        } else if o.json {
+            if hit {
+                self.printer.json_end(self.bytes, self.hits);
+            }
+        } else if self.printer.re.mode == SearchMode::Anchored && !limited && !o.invert
+            && self.before.back().is_some_and(|(_, raw)| raw.ends_with(b"\n"))
+            && self.printer.re.is_match(b"")
+        {
+            self.print_before();
+        }
+        hit
+    }
+}
+
+pub(super) fn search_anchored(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8>, bool) {
+    let (mut state, mut opts) = Stream::new(o, re, path);
+    state.block(&mut opts, data);
+    let hit = state.finish(opts.max_count == Some(0));
+    (state.printer.out, hit)
 }
 
 pub fn stream(
@@ -96,28 +226,9 @@ pub fn stream(
     if o.max_count == Some(0) {
         return Ok(false);
     }
-    if re.multiline {
-        // A match can extend arbitrarily far beyond a line boundary.
-        let mut raw = Vec::new();
-        input.read_to_end(&mut raw)?;
-        let (buf, hit) = search(o, re, &transcode(o, Data::Owned(raw)), path);
-        output.write_all(&buf)?;
-        output.flush()?;
-        return Ok(hit);
-    }
-    let mut opts = o.clone();
-    if o.quiet || o.files_only {
-        opts.max_count = Some(1);
-    }
-    let mut state = Stream {
-        printer: Printer { o, re, path, out: Vec::new(), header_done: false },
-        before: VecDeque::new(),
-        after: 0,
-        last_printed: 0,
-        number: 1,
-        bytes: 0,
-        hits: 0,
-    };
+    let immediate = re.mode == SearchMode::Multiline && !o.invert && (o.quiet || o.files_only);
+    let mut multiline = (re.mode == SearchMode::Multiline).then(|| multiline::Multiline::new(re));
+    let (mut state, mut opts) = Stream::new(o, re, path);
     let mut partial = Vec::new();
     let mut buf = vec![0; CHUNK];
     let mut decoder = o.encoding.map(|enc| enc.new_decoder());
@@ -153,10 +264,10 @@ pub fn stream(
             debug_assert_eq!(result, encoding_rs::CoderResult::InputEmpty);
             bytes = decoded.as_bytes();
         }
-        if !o.text && memchr::memchr(0, bytes).is_some() {
-            break;
-        }
-        let end = if eof {
+        let binary = if o.text { None } else { memchr::memchr(0, bytes) };
+        let end = if let Some(zero) = binary {
+            memchr::memrchr(b'\n', &bytes[..zero]).map_or(0, |i| i + 1)
+        } else if eof || immediate {
             bytes.len()
         } else if let Some(i) = memchr::memrchr(b'\n', bytes) {
             i + 1
@@ -164,45 +275,40 @@ pub fn stream(
             partial.extend_from_slice(bytes);
             continue;
         };
-        let block = if partial.is_empty() {
+        let block = if binary.is_some() && end == 0 {
+            &[][..]
+        } else if partial.is_empty() {
             &bytes[..end]
         } else {
             partial.extend_from_slice(&bytes[..end]);
             &partial[..]
         };
-        let done = state.block(&mut opts, block);
+        let done = match &mut multiline {
+            Some(m) => m.feed(&mut state, &mut opts, block, eof || binary.is_some()),
+            None => state.block(&mut opts, block),
+        };
         let out = &mut state.printer.out;
         if !out.is_empty() {
             output.write_all(out)?;
             output.flush()?;
             out.clear();
         }
-        if done || eof {
+        if done || eof || binary.is_some() {
             break;
         }
         partial.clear();
         partial.extend_from_slice(&bytes[end..]);
     }
-    let hit = state.hits > 0;
-    if !o.quiet {
-        if o.files_only {
-            if hit {
-                output.write_all(&file_output(o, path))?;
-            }
-        } else if o.count {
-            output.write_all(&count_output(o, path, state.hits).0)?;
-        } else if o.json && hit {
-            state.printer.json_end(state.bytes, state.hits);
-            output.write_all(&state.printer.out)?;
-        }
-        output.flush()?;
-    }
+    let hit = state.finish(opts.max_count == Some(0));
+    output.write_all(&state.printer.out)?;
+    output.flush()?;
     Ok(hit)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::{Data, search, transcode};
     use crate::engine::Flags;
 
     struct Chunks<'a>(&'a [u8], usize);
@@ -220,7 +326,148 @@ mod tests {
         for &size in sizes {
             let mut out = Vec::new();
             let hit = stream(o, re, name, Chunks(input, size), &mut out).unwrap();
-            assert_eq!((out, hit), want, "read size {size}");
+            assert_eq!((out, hit), want, "read size {size}, {:?}, invert={}, count={}, only={}, replace={}", re.ast, o.invert, o.count, o.only_matching, o.replace.is_some());
+        }
+    }
+
+    #[test]
+    fn multiline_discards_settled_input() {
+        let flags = Flags { multiline: true, ..Flags::default() };
+        for (pattern, count) in [
+            (r"foo\nbar", false), (r"\Afoo", false), (r"bar\n\z", false),
+            (r"(?s)foo.*bar", false), (r"(?s)foo.*never", true),
+        ] {
+            let re = Regex::new(pattern, flags).unwrap();
+            let opts = Opts { multiline: true, count, ..Opts::default() };
+            let (mut state, mut remaining) = Stream::new(&opts, &re, None);
+            let mut m = multiline::Multiline::new(&re);
+            let block = b"foo\nbar\n".repeat(64);
+            for _ in 0..64 {
+                assert!(!m.feed(&mut state, &mut remaining, &block, false));
+                assert!(m.buffered() < 32, "{pattern} retained {} bytes", m.buffered());
+                state.printer.out.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn end_assertion_only_accepts_the_last_candidate() {
+        let flags = Flags { multiline: true, ..Flags::default() };
+        let re = Regex::new(r"foo\nbar\n\z", flags).unwrap();
+        let opts = Opts { multiline: true, line_number: true, ..Opts::default() };
+        let (mut state, mut remaining) = Stream::new(&opts, &re, None);
+        let mut m = multiline::Multiline::new(&re);
+        for block in [b"foo\nbar\n".as_slice(), b"skip\nfoo\n", b"bar\n"] {
+            assert!(!m.feed(&mut state, &mut remaining, block, false));
+            assert!(state.printer.out.is_empty());
+        }
+        assert!(m.feed(&mut state, &mut remaining, b"", true));
+        assert_eq!(state.printer.out, b"4:foo\n5:bar\n");
+    }
+
+    #[test]
+    fn multiline_decoding_and_positions() {
+        let flags = Flags { multiline: true, ..Flags::default() };
+        let re = Regex::new(r"hé\n🍊", flags).unwrap();
+        let opts = Opts { multiline: true, json: true, ..Opts::default() };
+        let text = "\u{feff}one\nhé\n🍊\nother\nhé\n🍊";
+        let wide: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for data in [text.as_bytes(), &wide] {
+            check(&opts, &re, data, &[1, 3, 4, 7]);
+            let quiet = Opts { quiet: true, multiline: true, ..Opts::default() };
+            check(&quiet, &re, data, &[1, 2, 3, 5]);
+        }
+    }
+
+    #[test]
+    fn multiline_across_reads() {
+        let flags = Flags { multiline: true, ..Flags::default() };
+        let base = Opts { multiline: true, line_number: true, ..Opts::default() };
+        let data = "first\nfoo\nbar\nfoo\nbar\n\nother\nfoo\nβ\nlast".as_bytes();
+        for pattern in [
+            r"foo\nbar", r"(?s)foo.*?bar", r"(?s)foo.*bar", r"\nbar", r"foo\s+bar", r"\s+",
+            r"(?s:foo.{1,5}bar)", r"(foo)\n(bar)", r"(?s).", r"foo\nbar|foo", r"foo|bar\z",
+            r"\Afirst", r"\Afirst\nfoo", r"\A", r"\z", r"last\z", r"\Afoo|last\z",
+            r"(?s)β.*", r"foo\n\p{L}+", r"(?s)\bfoo.*?\blast\b", r"(?s)foo.*nope",
+        ] {
+            let re = Regex::new(pattern, flags).unwrap();
+            for o in [
+                base.clone(),
+                Opts { before: 1, after: 2, ..base.clone() },
+                Opts { count: true, ..base.clone() },
+                Opts { invert: true, ..base.clone() },
+                Opts { max_count: Some(1), after: 1, ..base.clone() },
+                Opts { only_matching: true, ..base.clone() },
+                Opts { replace: Some(b"<$1>".to_vec()), ..base.clone() },
+            ] {
+                check(&o, &re, data, &[1, 2, 5, 8, 13, 64]);
+            }
+        }
+    }
+
+    #[test]
+    fn multiline_backrefs_and_lookarounds() {
+        let flags = Flags { multiline: true, pcre: true, ..Flags::default() };
+        let data = b"one\nfoo\nfoo\nother\nfoo\nbar\nfoo\nlast\n";
+        for pattern in [r"(foo)\n\1", r"foo(?=\nbar)", r"foo(?!\nbar)", r"(?<=foo\n)bar", r"(?s)(?>foo.*?bar)\nfoo"] {
+            let re = Regex::new(pattern, flags).unwrap();
+            let o = Opts { multiline: true, line_number: true, ..Opts::default() };
+            check(&o, &re, data, &[1, 3, 7, 64]);
+        }
+    }
+
+    #[test]
+    fn anchored_search_is_independent_of_read_size() {
+        let flags = Flags { multiline: true, ..Flags::default() };
+        let base = Opts { multiline: true, line_number: true, ..Opts::default() };
+        for pattern in ["^", "$", "^$", "^|$", "^a*", "a*$", "^(a+)?$"] {
+            let re = Regex::new(pattern, flags).unwrap();
+            for input in ["a\n\né\nabc\n\nlast", "aaa\n\nlast\n", "a", "\n", ""] {
+                for o in [
+                    base.clone(),
+                    Opts { before: 2, after: 1, ..base.clone() },
+                    Opts { count: true, ..base.clone() },
+                    Opts { count: true, invert: true, ..base.clone() },
+                    Opts { max_count: Some(2), after: 2, ..base.clone() },
+                    Opts { only_matching: true, ..base.clone() },
+                    Opts { json: true, ..base.clone() },
+                    Opts { replace: Some(b"<$1>".to_vec()), ..base.clone() },
+                ] {
+                    check(&o, &re, input.as_bytes(), &[1, 2, 3, 5, 64]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn binary_cut_keeps_complete_lines_across_reads() {
+        let re = Regex::new("hit", Flags::default()).unwrap();
+        let input = b"ok\nhit\nhit\0here\nhit\n";
+        let base = Opts { line_number: true, ..Opts::default() };
+        for size in 1..=input.len() {
+            for (opts, expected) in [
+                (base.clone(), &b"2:hit\n"[..]),
+                (Opts { count: true, ..base.clone() }, b"1\n"),
+                (Opts { before: 1, after: 1, ..base.clone() }, b"1-ok\n2:hit\n"),
+                (Opts { text: true, ..base.clone() }, b"2:hit\n3:hit\0here\n4:hit\n"),
+            ] {
+                let mut out = Vec::new();
+                assert!(stream(&opts, &re, None, Chunks(input, size), &mut out).unwrap());
+                assert_eq!(out, expected, "read size {size}");
+            }
+        }
+    }
+
+    #[test]
+    fn json_limit_counts_only_consumed_lines() {
+        let re = Regex::new("hit", Flags::default()).unwrap();
+        let opts = Opts { json: true, max_count: Some(1), after: 1, ..Opts::default() };
+        let input = b"hit\nnext\nignored\nhit\n";
+        let want = search(&opts, &re, &input[..9], None).0;
+        for size in 1..=input.len() {
+            let mut out = Vec::new();
+            assert!(stream(&opts, &re, None, Chunks(input, size), &mut out).unwrap());
+            assert_eq!(out, want, "read size {size}");
         }
     }
 

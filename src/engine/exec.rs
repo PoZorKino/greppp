@@ -25,6 +25,25 @@ pub enum Inst {
     Match,
 }
 
+impl Inst {
+    #[inline]
+    pub(super) fn consume(&self, hay: &[u8], pos: usize) -> Option<usize> {
+        match self {
+            Inst::Byte(b) if hay.get(pos) == Some(b) => Some(1),
+            Inst::ByteCi(b) if hay.get(pos).is_some_and(|x| x.to_ascii_lowercase() == *b) => Some(1),
+            Inst::Class { ascii, ranges } => match decode(hay, pos)? {
+                (b, 1) => (ascii[(b >> 6) as usize] & (1 << (b & 63)) != 0).then_some(1),
+                (c, width) => class::contains(ranges, c).then_some(width),
+            },
+            Inst::Any { nl } => {
+                let (c, width) = decode(hay, pos)?;
+                (*nl || c != 10).then_some(width)
+            }
+            _ => None,
+        }
+    }
+}
+
 pub struct Prog {
     pub(super) cache_id: u64,
     pub(super) runs: Option<Box<super::runs::Program>>,
@@ -59,6 +78,28 @@ fn join_points(insts: &[Inst]) -> Vec<bool> {
 }
 
 impl Prog {
+    pub(crate) fn history(&self) -> usize {
+        self.insts.iter().filter_map(|inst| match inst {
+            Inst::Around { sub, ahead, back, .. } => {
+                let n = if *ahead { 0 } else { back.unwrap_or(usize::MAX) };
+                Some(n.saturating_add(self.subs[*sub].history()))
+            }
+            _ => None,
+        }).max().unwrap_or(0)
+    }
+
+    pub(crate) fn has_text_start(&self) -> bool {
+        self.insts.iter().any(|i| matches!(i, Inst::Look(Look::StartText)))
+    }
+
+    pub(crate) fn starts_at_text(&self) -> bool {
+        matches!(self.insts.get(1), Some(Inst::Look(Look::StartText)))
+    }
+
+    pub(super) fn prefix(&self) -> Option<&memchr::memmem::Finder<'static>> {
+        self.prefix.as_ref()
+    }
+
     pub(super) fn has_prefix(&self) -> bool {
         self.prefix.is_some()
     }
@@ -511,10 +552,11 @@ struct Run<'a> {
     memo: bool,
     must_end: Option<usize>,
     steps: u64,
+    pending: bool,
 }
 
 impl Run<'_> {
-    fn attempt<const BOOLEAN: bool>(&mut self, pc: usize, s: usize, sc: &mut Scratch) -> bool {
+    fn attempt<const BOOLEAN: bool, const PARTIAL: bool>(&mut self, pc: usize, s: usize, sc: &mut Scratch) -> bool {
         let insts = &self.prog.insts;
         let h = self.hay;
         sc.stack.clear();
@@ -557,6 +599,14 @@ impl Run<'_> {
                     if self.steps > STEP_LIMIT {
                         return false;
                     }
+                }
+                if PARTIAL && pos == h.len() && matches!(insts[pc],
+                    Inst::Byte(_) | Inst::ByteCi(_) | Inst::Class { .. } | Inst::Any { .. }
+                    | Inst::Look(Look::EndText | Look::EndLine | Look::Word | Look::NotWord
+                        | Look::WordStart | Look::WordEnd | Look::NotNextWord))
+                {
+                    self.pending = true;
+                    return false;
                 }
                 match &insts[pc] {
                     Inst::Byte(b) => {
@@ -628,6 +678,10 @@ impl Run<'_> {
                         let (Some(Some(a)), Some(Some(b))) = (sc.caps.get(2 * group), sc.caps.get(2 * group + 1)) else { break };
                         let (a, b) = (*a, *b);
                         let Some(n) = b.checked_sub(a) else { break };
+                        if PARTIAL && n > h.len() - pos && (*ci || h[a..b].starts_with(&h[pos..])) {
+                            self.pending = true;
+                            return false;
+                        }
                         if *ci {
                             if let Some(m) = eq_fold(&h[a..b], &h[pos..]) {
                                 pc += 1;
@@ -675,14 +729,15 @@ impl Run<'_> {
                     Inst::Around { sub, ahead, negate, back } => {
                         let sub = &self.prog.subs[*sub];
                         let found = if *ahead {
-                            sub_match(sub, h, pos, None, &sc.caps)
+                            sub_match::<PARTIAL>(sub, h, pos, None, &sc.caps, &mut self.pending)
                         } else {
                             let lo = match back {
                                 Some(m) => pos.saturating_sub(*m),
                                 None => 0,
                             };
-                            (lo..=pos).rev().find_map(|s| sub_match(sub, h, s, Some(pos), &sc.caps))
+                            (lo..=pos).rev().find_map(|s| sub_match::<PARTIAL>(sub, h, s, Some(pos), &sc.caps, &mut self.pending))
                         };
+                        if PARTIAL && self.pending { return false; }
                         if found.is_some() != *negate {
                             if let Some(newcaps) = found.filter(|_| !*negate) {
                                 for (slot, v) in newcaps.into_iter().enumerate().skip(2) {
@@ -710,7 +765,9 @@ impl Run<'_> {
     }
 }
 
-fn sub_match(prog: &Prog, h: &[u8], s: usize, must_end: Option<usize>, caps: &[Option<usize>]) -> Option<Vec<Option<usize>>> {
+fn sub_match<const PARTIAL: bool>(
+    prog: &Prog, h: &[u8], s: usize, must_end: Option<usize>, caps: &[Option<usize>], pending: &mut bool,
+) -> Option<Vec<Option<usize>>> {
     let mut sc = Scratch::default();
     sc.caps = caps.to_vec();
     sc.loops.resize(prog.loops, None);
@@ -721,8 +778,38 @@ fn sub_match(prog: &Prog, h: &[u8], s: usize, must_end: Option<usize>, caps: &[O
     if memo {
         sc.visited = vec![0; bits.div_ceil(64)];
     }
-    let mut run = Run { prog, hay: h, base: s, restart: false, bounded: false, memo, must_end, steps: 0 };
-    run.attempt::<false>(0, s, &mut sc).then_some(sc.caps)
+    let mut run = Run { prog, hay: h, base: s, restart: false, bounded: false, memo, must_end, steps: 0, pending: false };
+    let found = run.attempt::<false, PARTIAL>(0, s, &mut sc);
+    *pending |= run.pending;
+    found.then_some(sc.caps)
+}
+
+pub(super) fn probe(prog: &Prog, hay: &[u8], start: usize, eof: bool) -> super::stream::Step {
+    use super::stream::Step;
+    with_scratch(|sc| {
+        sc.caps.clear();
+        sc.caps.resize(prog.slots, None);
+        sc.loops.clear();
+        sc.loops.resize(prog.loops, None);
+        sc.cuts.clear();
+        sc.cuts.resize(prog.cuts, 0);
+        let mut run = Run {
+            prog, hay, base: start, restart: false, bounded: false, memo: false,
+            must_end: None, steps: 0, pending: false,
+        };
+        let found = if eof {
+            run.attempt::<false, false>(0, start, sc)
+        } else {
+            run.attempt::<false, true>(0, start, sc)
+        };
+        if run.pending {
+            Step::Pending(start)
+        } else if found {
+            Step::Match(start, sc.caps[1].unwrap())
+        } else {
+            Step::Done
+        }
+    })
 }
 
 pub fn search(prog: &Prog, hay: &[u8], start: usize, out: &mut [Option<usize>]) -> bool {
@@ -756,7 +843,11 @@ fn execute<const BOOLEAN: bool>(prog: &Prog, hay: &[u8], start: usize, out: &mut
     }
     let mut cursor = start;
     let locator = prog.delimiter.zip(prog.first.as_deref());
-    let first = if let Some((d, set)) = locator {
+    let absolute = prog.starts_at_text();
+    let first = if absolute {
+        if start != 0 { return false; }
+        0
+    } else if let Some((d, set)) = locator {
         let Some(i) = run_start(hay, &mut cursor, d, set) else { return false };
         i
     } else if let Some(prefix) = &prog.prefix {
@@ -796,16 +887,16 @@ fn execute<const BOOLEAN: bool>(prog: &Prog, hay: &[u8], start: usize, out: &mut
         let base = first + skip;
         sc.visited.clear();
         let mut run = Run {
-            prog, hay, base, restart: false, bounded: true, memo: prog.memo, must_end: None, steps: 0,
+            prog, hay, base, restart: false, bounded: true, memo: prog.memo, must_end: None, steps: 0, pending: false,
         };
-        let retry = prog.retry.as_ref().filter(|_| memchr::memchr(b'\n', hay).is_none())
+        let retry = prog.retry.as_ref().filter(|_| !absolute && memchr::memchr(b'\n', hay).is_none())
             .or(prog.first.as_ref());
         let mut s = first;
         loop {
             if !BOOLEAN && !sc.caps.is_empty() {
                 sc.caps[0] = Some(s);
             }
-            if run.attempt::<BOOLEAN>(1 + skip, s + skip, sc) {
+            if run.attempt::<BOOLEAN, false>(1 + skip, s + skip, sc) {
                 if !BOOLEAN {
                     out.copy_from_slice(&sc.caps[..out.len()]);
                 }
@@ -815,7 +906,7 @@ fn execute<const BOOLEAN: bool>(prog: &Prog, hay: &[u8], start: usize, out: &mut
                 sc.stack.clear();
                 return super::pike::search(prog, hay, first, out, boundary);
             }
-            if s >= hay.len() {
+            if absolute || s >= hay.len() {
                 return false;
             }
             s += 1;

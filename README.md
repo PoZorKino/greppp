@@ -54,9 +54,21 @@ run `gpp --help` for the full flag list. config: `~/.config/gpp/config` (`$GPP_C
 
 ## search behavior
 
-Piped input is searched as complete lines arrive. Use `-` as the only path to select stdin explicitly. `-q` and `-l` stop at the first matching line. `-m` stops after the requested matches and any trailing context. Counts print at the limit or EOF. Memory use depends on the longest line and requested context. A `-U` pattern that can cross line boundaries still buffers stdin until EOF.
+Piped input is searched as complete lines arrive. By default, line-by-line searches stop at the first NUL byte and keep complete lines before it. Use `-a` to search through NUL bytes. Use `-` as the only path to select stdin explicitly. `-q` and `-l` stop at the first matching line. `-m` stops after the requested matches and any trailing context. Counts print at the limit or EOF. For line-by-line searches, memory use depends on the longest line and requested context.
+
+With `-U`, matches can span reads and lines. `tail -f app.log | gpp -Un 'ERROR\nDetails:'` prints both lines as soon as the second line is complete. `\A` can match at the start of the stream. `\z` needs EOF to confirm the end. The search drops earlier lines as they stop being candidates.
+
+Greedy matches can grow as more input arrives. Plain output can print lines already known to match. Replacements, highlighting, JSON and `-o` may need the final match boundary. Unbounded patterns and lookbehinds can retain more input. Use a lazy repeat like `(?s)BEGIN.*?END` to stop at the first delimiter.
+
+Search and indexing respect `.gitignore`, `.ignore` and `.rgignore`. The daemon refreshes the index when these rules change. Use `gpp index --no-ignore` to include ignored files.
 
 The index can filter on trigrams across mandatory repetitions. For example, `[0-9]+ms` needs at least one of `0ms` through `9ms`. Use `--stats` to see the query and candidate count. New indexes record empty skipped-file lists, so searches can skip scanning the file table. Existing indexes still work. Run `gpp index --full` to get that optimization immediately on an older text-only index.
+
+## cpu usage
+
+automatic indexing and the daemon use two workers per pool by default and run at lower priority on unix. `GPP_THREADS=2` also limits foreground worker pools. `GPP_NO_DAEMON=1` disables daemon startup. a first search can still start a one-off index build.
+
+without a daemon, `find` and `du` check for stale filename indexes after 30 seconds. a subfolder query then scans just that folder and leaves the parent index alone. `--fresh` refreshes the whole index. `find -E` searches the whole index and refreshes it when stale.
 
 ## benchmarks
 

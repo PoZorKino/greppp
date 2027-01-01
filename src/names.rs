@@ -145,13 +145,17 @@ fn rel_bytes(root: &Path, p: &Path) -> Vec<u8> {
 }
 
 fn put(out: &mut Vec<u8>, e: &Entry) {
+    put_ref(out, e.as_ref());
+}
+
+fn put_ref(out: &mut Vec<u8>, e: EntryRef) {
     out.push(e.kind);
     out.extend_from_slice(&e.ino.to_le_bytes());
     out.extend_from_slice(&e.size.to_le_bytes());
     out.extend_from_slice(&e.alloc.to_le_bytes());
     out.extend_from_slice(&e.mtime.to_le_bytes());
     out.extend_from_slice(&(e.path.len() as u16).to_le_bytes());
-    out.extend_from_slice(&e.path);
+    out.extend_from_slice(e.path);
 }
 
 fn get(b: &[u8], at: usize) -> Option<(EntryRef<'_>, usize)> {
@@ -195,8 +199,12 @@ impl Drop for Local<'_> {
 }
 
 pub fn walk_entries(root: &Path, start: &Path) -> Vec<Entry> {
+    walk_with_threads(root, start, crate::scan::threads())
+}
+
+fn walk_with_threads(root: &Path, start: &Path, threads: usize) -> Vec<Entry> {
     let out = Mutex::new(Vec::new());
-    walker(start).build_parallel().run(|| {
+    walker(start).threads(threads).build_parallel().run(|| {
         let mut local = Local { items: Vec::with_capacity(4096), out: &out };
         let root = root.to_path_buf();
         Box::new(move |e| {
@@ -216,36 +224,35 @@ pub fn walk_entries(root: &Path, start: &Path) -> Vec<Entry> {
     out.into_inner().unwrap()
 }
 
-fn write_base(dir: &Path, gen: u64, entries: &[EntryRef]) -> Result<()> {
-    let mut chunks = Vec::new();
-    let mut body = Vec::with_capacity(entries.len() * 64);
-    for (i, e) in entries.iter().enumerate() {
+fn write_base<'a>(dir: &Path, gen: u64, count: usize, entries: impl Iterator<Item = EntryRef<'a>>) -> Result<()> {
+    let nchunks = count.div_ceil(CHUNK);
+    let mut header = Vec::with_capacity(HEADER + nchunks * 8);
+    header.extend_from_slice(MAGIC);
+    header.extend_from_slice(&gen.to_le_bytes());
+    header.extend_from_slice(&(count as u64).to_le_bytes());
+    header.extend_from_slice(&(nchunks as u64).to_le_bytes());
+    let mut f = File::create(dir.join("base.tmp"))?;
+    let mut offset = (HEADER + nchunks * 8) as u64;
+    f.seek(SeekFrom::Start(offset))?;
+    let mut buf = Vec::with_capacity(CHUNK * 64);
+    for (i, e) in entries.enumerate() {
         if i % CHUNK == 0 {
-            chunks.push(body.len() as u64);
+            f.write_all(&buf)?;
+            offset += buf.len() as u64;
+            buf.clear();
+            header.extend_from_slice(&offset.to_le_bytes());
         }
-        body.push(e.kind);
-        body.extend_from_slice(&e.ino.to_le_bytes());
-        body.extend_from_slice(&e.size.to_le_bytes());
-        body.extend_from_slice(&e.alloc.to_le_bytes());
-        body.extend_from_slice(&e.mtime.to_le_bytes());
-        body.extend_from_slice(&(e.path.len() as u16).to_le_bytes());
-        body.extend_from_slice(e.path);
+        put_ref(&mut buf, e);
     }
-    let tmp = dir.join("base.tmp");
-    let mut f = std::io::BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
-    f.write_all(MAGIC)?;
-    f.write_all(&gen.to_le_bytes())?;
-    f.write_all(&(entries.len() as u64).to_le_bytes())?;
-    f.write_all(&(chunks.len() as u64).to_le_bytes())?;
-    let data_off = (HEADER + chunks.len() * 8) as u64;
-    for c in &chunks {
-        f.write_all(&(c + data_off).to_le_bytes())?;
-    }
-    f.write_all(&body)?;
-    f.flush()?;
-    drop(f);
-    std::fs::rename(tmp, dir.join("base"))?;
+    f.write_all(&buf)?;
+    f.rewind()?;
+    f.write_all(&header)?;
     Ok(())
+}
+
+fn publish_base(dir: &Path, gen: u64) -> Result<()> {
+    std::fs::rename(dir.join("base.tmp"), dir.join("base"))?;
+    write_log_header(dir, gen)
 }
 
 fn write_log_header(dir: &Path, gen: u64) -> Result<()> {
@@ -260,7 +267,13 @@ pub struct BuildReport {
     pub secs: f64,
 }
 
+const MAX_AGE: Duration = Duration::from_secs(30);
+
 pub fn build(root: &Path) -> Result<BuildReport> {
+    build_names(root, false)
+}
+
+fn build_names(root: &Path, automatic: bool) -> Result<BuildReport> {
     let t = Instant::now();
     if !root.is_dir() {
         bail!("{} is not a directory", root.display());
@@ -269,11 +282,16 @@ pub fn build(root: &Path) -> Result<BuildReport> {
     std::fs::create_dir_all(&dir)?;
     let lock = File::options().read(true).write(true).create(true).truncate(false).open(dir.join("write.lock"))?;
     lock.lock()?;
+    if automatic && age(root) <= MAX_AGE {
+        if let Ok(names) = Names::open(root) {
+            return Ok(BuildReport { entries: names.len(), secs: t.elapsed().as_secs_f64() });
+        }
+    }
     let gen = Names::open(root).map(|n| n.gen + 1).unwrap_or(1);
-    let entries = walk_entries(root, root);
-    let refs: Vec<EntryRef> = entries.iter().map(Entry::as_ref).collect();
-    write_base(&dir, gen, &refs)?;
-    write_log_header(&dir, gen)?;
+    let threads = if automatic { crate::scan::background_threads() } else { crate::scan::threads() };
+    let entries = walk_with_threads(root, root, threads);
+    write_base(&dir, gen, entries.len(), entries.iter().map(Entry::as_ref))?;
+    publish_base(&dir, gen)?;
     std::fs::write(dir.join("root"), format!("{}\n", root.to_string_lossy()))?;
     Ok(BuildReport { entries: entries.len(), secs: t.elapsed().as_secs_f64() })
 }
@@ -379,12 +397,9 @@ impl Names {
         self.count + self.latest.len()
     }
 
-    pub fn scan<F>(&self, f: F)
-    where
-        F: Fn(EntryRef) + Sync,
-    {
-        let n = self.chunks.len();
-        (0..n).into_par_iter().for_each(|ci| {
+    fn fold<'a, T: Default + Send>(&'a self, f: impl Fn(&mut T, EntryRef<'a>) + Sync) -> Vec<T> {
+        let chunk = |ci: usize| {
+            let mut local = T::default();
             let mut at = self.chunks[ci];
             let left = (self.count - ci * CHUNK).min(CHUNK);
             for _ in 0..left {
@@ -393,40 +408,35 @@ impl Names {
                 if self.latest.contains_key(e.path) || self.hidden_by_removal(e.path, 0) {
                     continue;
                 }
-                f(e);
+                f(&mut local, e);
             }
-        });
+            local
+        };
+        let mut parts: Vec<T> = match self.chunks.len() {
+            0 => vec![T::default()],
+            1 => vec![chunk(0)],
+            n => (0..n).into_par_iter().map(chunk).collect(),
+        };
         for (seq, e) in self.latest.values() {
             if let Some(e) = e {
                 if !self.hidden_by_removal(&e.path, *seq) {
-                    f(e.as_ref());
+                    f(&mut parts[0], e.as_ref());
                 }
             }
         }
+        parts
     }
 
     pub fn compact(self) -> Result<usize> {
         let dir = names_dir(&self.root);
         let lock = File::options().read(true).write(true).create(true).truncate(false).open(dir.join("write.lock"))?;
         lock.lock()?;
-        let all = Mutex::new(Vec::with_capacity(self.len()));
-        self.scan(|e| {
-            all.lock().unwrap().push(Entry {
-                kind: e.kind,
-                ino: e.ino,
-                size: e.size,
-                alloc: e.alloc,
-                mtime: e.mtime,
-                path: e.path.to_vec(),
-            })
-        });
+        let parts = self.fold::<Vec<EntryRef>>(|out, e| out.push(e));
         let next_gen = self.gen + 1;
+        let count = parts.iter().map(Vec::len).sum();
+        write_base(&dir, next_gen, count, parts.into_iter().flatten())?;
         drop(self);
-        let all = all.into_inner().unwrap();
-        let count = all.len();
-        let refs: Vec<EntryRef> = all.iter().map(Entry::as_ref).collect();
-        write_base(&dir, next_gen, &refs)?;
-        write_log_header(&dir, next_gen)?;
+        publish_base(&dir, next_gen)?;
         Ok(count)
     }
 }
@@ -440,15 +450,20 @@ pub struct Logger {
 }
 
 impl Logger {
-    pub fn start(root: &Path) -> Result<Option<Logger>> {
+    pub fn lock(root: &Path) -> Result<Option<File>> {
         let dir = names_dir(root);
         let lock = File::options().read(true).write(true).create(true).truncate(false).open(dir.join("daemon.lock"))?;
         if lock.try_lock().is_err() {
             return Ok(None);
         }
+        Ok(Some(lock))
+    }
+
+    pub fn start_locked(root: &Path, lock: File) -> Result<Logger> {
+        let dir = names_dir(root);
         let r = build(root)?;
         let file = File::options().append(true).open(dir.join("log"))?;
-        Ok(Some(Logger { root: root.to_path_buf(), dir, file: Some(file), base_count: r.entries, _lock: lock }))
+        Ok(Logger { root: root.to_path_buf(), dir, file: Some(file), base_count: r.entries, _lock: lock })
     }
 
     pub fn rebuild(&mut self) -> Result<()> {
@@ -551,23 +566,63 @@ pub fn current(root: &Path) -> Option<(u64, u64)> {
     Some((u64::from_le_bytes(head), len))
 }
 
-pub fn ensure(target: &Path, fresh: bool, quiet: bool) -> Result<Names> {
-    let root = match find_root(target) {
-        Some(r) => r,
-        None => {
-            let dir = if target.is_dir() { target.to_path_buf() } else { target.parent().unwrap_or(target).to_path_buf() };
-            if !quiet {
-                eprint!("gpp: indexing names under {}... ", dir.display());
-            }
-            let r = build(&dir)?;
-            if !quiet {
-                eprintln!("{} entries in {:.2}s", r.entries, r.secs);
-            }
-            return Names::open(&dir);
+pub enum Query {
+    Indexed(Names),
+    Scoped { root: PathBuf, entries: Vec<Entry> },
+}
+
+impl Query {
+    pub fn root(&self) -> &Path {
+        match self {
+            Self::Indexed(n) => &n.root,
+            Self::Scoped { root, .. } => root,
         }
-    };
-    if fresh || (!daemon_watching(&root) && age(&root) > Duration::from_secs(30)) {
-        build(&root)?;
     }
-    Names::open(&root)
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Indexed(n) => n.len(),
+            Self::Scoped { entries, .. } => entries.len(),
+        }
+    }
+
+    pub fn unfiltered_count(&self) -> Option<usize> {
+        match self {
+            Self::Indexed(n) if n.latest.is_empty() && n.removed.is_empty() => Some(n.count),
+            _ => None,
+        }
+    }
+
+    pub fn fold<'a, T: Default + Send>(&'a self, f: impl Fn(&mut T, EntryRef<'a>) + Sync) -> Vec<T> {
+        match self {
+            Self::Indexed(n) => n.fold(f),
+            Self::Scoped { entries, .. } => {
+                let mut result = T::default();
+                for e in entries {
+                    f(&mut result, e.as_ref());
+                }
+                vec![result]
+            }
+        }
+    }
+}
+
+pub fn ensure(target: &Path, fresh: bool, everywhere: bool) -> Result<Query> {
+    let Some(root) = find_root(target) else {
+        let dir = if target.is_dir() { target } else { target.parent().unwrap_or(target) };
+        eprint!("gpp: indexing names under {}... ", dir.display());
+        let r = build_names(dir, !fresh)?;
+        eprintln!("{} entries in {:.2}s", r.entries, r.secs);
+        return Names::open(dir).map(Query::Indexed);
+    };
+    if fresh {
+        build(&root)?;
+    } else if !daemon_watching(&root) && age(&root) > MAX_AGE {
+        if !everywhere && target != root && target.is_dir() {
+            let entries = walk_with_threads(&root, target, crate::scan::background_threads());
+            return Ok(Query::Scoped { root, entries });
+        }
+        build_names(&root, true)?;
+    }
+    Names::open(&root).map(Query::Indexed)
 }

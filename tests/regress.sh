@@ -48,7 +48,14 @@ same "-f with an empty line matches all" "printf 'x\ny\n' | $G -f blank.txt" "pr
 
 same "lookahead sees earlier group" "printf 'abcabc\nabcx\n' | $G -P '(abc)(?=\\1)'" "printf 'abcabc\nabcx\n' | rg -P '(abc)(?=\\1)'"
 same "lookahead capture used after" "printf 'abab\nabcd\n' | $G -P '(?=(ab))\\1\\1'" "printf 'abab\nabcd\n' | rg -P '(?=(ab))\\1\\1'"
-same "-o empty matches over utf-8" "printf 'é1é\n' | $G -o '[0-9]*'" "printf '\n1\n\n'"
+same "-o empty matches over utf-8" "printf 'é1é\n' | $G -o '[0-9]*'" "printf 'é1é\n' | rg -o '[0-9]*'"
+same "empty highlights preserve utf-8" "printf 'é\n' | $G --color always 'x*'" "printf 'é\n'"
+printf 'café\nbar' > spans.txt
+for opts in '-on' '-Uon' '-r Z' '-U -r Z'; do
+    same "empty spans in file $opts" "$G $opts 'x*' spans.txt" "rg $opts 'x*' spans.txt"
+    same "empty spans on stdin $opts" "$G $opts 'x*' < spans.txt" "rg $opts 'x*' < spans.txt"
+done
+same "end anchor without newline" "$G -r Z '$' spans.txt" "rg -r Z '$' spans.txt"
 
 { printf 'needle\n'; head -c 8388610 /dev/zero | tr '\000' x; printf '\nneedle\000x\nneedle'; } > late-nul
 for workers in 1 16; do
@@ -89,6 +96,20 @@ same "alternation follows branch order" "printf 'abc\n' | $G -o 'a|abc'" "printf
 same "raw bytes around literal" "printf '\\377abc\\000abc\n' | $G -a -o abc" "printf 'abc\nabc\n'"
 printf 'start\n1234\n\nmiddle\n5678\nend' > skipped.txt
 same "preserve skipped text and missing newline" "$G replace '[0-9]{4}' X skipped.txt >/dev/null && cat skipped.txt" "printf 'start\nX\n\nmiddle\nX\nend'"
+
+mkdir -p scoped/child scoped/other
+printf 'aaa' > scoped/child/a
+printf 'xyz' > scoped/other/b
+$G find -c --in scoped --fresh >/dev/null 2>&1 || exit 1
+touch -t 200001010000 "$GPP_INDEX_DIR"/names/*/base
+printf 'z' > scoped/child/z
+same "stale scoped count sees new names" "$G find -c --in scoped/child" "echo 2"
+same "stale scoped path stays relative to index" "$G find -pc --in scoped/child child/z" "echo 1"
+same "stale scoped du sees new size" "$G du -b --apparent scoped/child | tail -1 | awk '{print \$1}'" "echo 4"
+same "scoped lookup leaves the parent alone" "find \"\$GPP_INDEX_DIR/names\" -name base -mtime +1 | wc -l" "echo 1"
+same "everywhere refresh covers whole root" "$G find -Ec --in scoped/child" "echo 5"
+same "limited reverse name sort" "$G find --in scoped -n1 -r -s name" "echo scoped/child/z"
+same "count ignores output limit" "$G find -c --in scoped -n1" "echo 5"
 
 cd /; rm -rf "$W"
 [ $fail = 0 ] && echo ALL PASS

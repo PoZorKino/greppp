@@ -4,6 +4,7 @@ mod dfa;
 mod exec;
 mod precheck;
 mod pike;
+pub(crate) mod stream;
 mod lazy;
 mod packed;
 mod scalar;
@@ -56,8 +57,15 @@ pub struct Flags {
     pub multiline: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SearchMode {
+    Line,
+    Anchored,
+    Multiline,
+}
+
 pub struct Regex {
-    pub multiline: bool,
+    pub mode: SearchMode,
     min_bytes: usize,
     pub(crate) prog: exec::Prog,
     pub groups: usize,
@@ -76,9 +84,12 @@ pub struct Regex {
 }
 
 enum Special {
+    Boundary(anchored::Boundary),
     Anchored(anchored::Anchored),
     Alternating(Box<runs::Alternating>),
     WordPrefix(memchr::memmem::Finder<'static>),
+    #[cfg(target_arch = "x86_64")]
+    LiteralPair(memchr::arch::x86_64::sse2::packedpair::Finder),
     #[cfg(target_arch = "x86_64")]
     Sequence(Box<sequence::Sequence>),
     Reverse(Box<reverse::Reverse>),
@@ -148,12 +159,16 @@ fn min_bytes(node: &Node) -> usize {
 impl AsciiRun {
     fn compile(n: &Node) -> Option<Self> {
         let Node::Repeat { node, min, .. } = n else { return None };
-        let Node::Class(ranges) = node.as_ref() else { return None };
+        Self::from_class(node, *min as usize)
+    }
+
+    fn from_class(node: &Node, len: usize) -> Option<Self> {
+        let Node::Class(ranges) = node else { return None };
         let &[(lo, hi)] = ranges.as_slice() else { return None };
-        if *min == 0 || hi >= 128 || (lo..=hi).contains(&10) {
+        if len == 0 || hi >= 128 || (lo..=hi).contains(&10) {
             return None;
         }
-        Some(Self { low: lo as u8, width: (hi - lo) as u8, len: *min as usize })
+        Some(Self { low: lo as u8, width: (hi - lo) as u8, len })
     }
 
     fn find(&self, hay: &[u8], mut start: usize) -> Option<usize> {
@@ -203,6 +218,21 @@ fn exact_literal(n: &Node) -> bool {
     }
 }
 
+fn literal_pair(lits: &[Literal]) -> Option<Special> {
+    #[cfg(not(target_arch = "x86_64"))]
+    { let _ = lits; None }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use memchr::arch::{all::packedpair::Pair, x86_64::sse2::packedpair::Finder};
+
+        let [lit] = lits else { return None };
+        let needle = &lit.bytes;
+        let prefix = needle.len().saturating_sub(15);
+        let pair = Pair::new(&needle[..prefix])?;
+        Finder::with_pair(needle, pair).map(Special::LiteralPair)
+    }
+}
+
 fn shared_prefix(lits: &[Literal]) -> Option<memchr::memmem::Finder<'static>> {
     if lits.len() < 2 || lits.iter().any(|l| l.ci || l.bytes.len() > 128) {
         return None;
@@ -218,10 +248,55 @@ fn shared_prefix(lits: &[Literal]) -> Option<memchr::memmem::Finder<'static>> {
     Some(memchr::memmem::Finder::new(prefix).into_owned())
 }
 
+pub struct RangePair {
+    pub first: [u8; 2],
+    pub second: [u8; 2],
+    pub ascii: bool,
+    runs: Option<AdjacentRuns>,
+}
+
+struct AdjacentRuns {
+    before: AsciiRun,
+    after: AsciiRun,
+    offset: usize,
+}
+
+impl AdjacentRuns {
+    fn compile(items: &[Node], pair_index: usize) -> Option<Self> {
+        let [left, Node::Lit { c, ci: false }, right] = items else { return None };
+        if !c.is_ascii_punctuation() { return None; }
+        let run = |node: &Node| match node {
+            Node::Class(_) => AsciiRun::from_class(node, 1),
+            _ => AsciiRun::compile(node).filter(|r| r.len <= 16),
+        };
+        Some(Self { before: run(left)?, after: run(right)?, offset: usize::from(pair_index == 0) })
+    }
+
+    #[inline]
+    fn accepts(&self, data: &[u8], at: usize) -> bool {
+        let center = at + self.offset;
+        let (left, right) = (&self.before, &self.after);
+        if center < left.len || center + 1 + right.len > data.len() { return false; }
+        data[center-left.len..center].iter().all(|x| x.wrapping_sub(left.low) <= left.width)
+            && data[center+1..center+1+right.len].iter().all(|x| x.wrapping_sub(right.low) <= right.width)
+    }
+}
+
+impl RangePair {
+    #[inline]
+    pub fn accepts(&self, data: &[u8], at: usize) -> bool {
+        self.runs.as_ref().is_none_or(|runs| runs.accepts(data, at))
+    }
+
+    pub fn exact(&self) -> bool {
+        self.runs.is_some()
+    }
+}
+
 enum LineFilter {
     Suffix(memchr::memmem::Finder<'static>),
     EndByte(u8),
-    Pair([u8; 2], [u8; 2], bool),
+    Pair(RangePair),
 }
 
 impl LineFilter {
@@ -229,12 +304,14 @@ impl LineFilter {
         if lits.len() == 1 {
             if lits[0].bytes.len() != 1 { return None; }
             let Node::Concat(items) = node else { return None };
-            return items.windows(2).filter_map(|pair| {
+            return items.windows(2).enumerate().filter_map(|(index, pair)| {
                 let (a, aa) = Self::range(&pair[0])?;
                 let (b, ba) = Self::range(&pair[1])?;
-                Some((a, b, aa && ba))
-            }).min_by_key(|&(a, b, _)| Self::weight(a) * Self::weight(b))
-                .map(|(a, b, ascii)| Self::Pair(a, b, ascii));
+                Some((a, b, aa && ba, index))
+            }).min_by_key(|&(a, b, _, _)| Self::weight(a) * Self::weight(b))
+                .map(|(first, second, ascii, index)| Self::Pair(RangePair {
+                    first, second, ascii, runs: AdjacentRuns::compile(items, index),
+                }));
         }
         if let Node::Concat(items) = node {
             if let Some(Node::Lit { c, ci: false }) = items.last() {
@@ -494,7 +571,14 @@ impl LineScan<'_> {
         }
         if let Some(filter) = &self.re.line_filter {
             let suffix = match filter {
-                LineFilter::Pair(a, b, ascii) => return LineFilter::pair(hay.get(from..)?, *a, *b, *ascii).map(|i| from + i),
+                LineFilter::Pair(pair) => {
+                    let mut at = from;
+                    loop {
+                        at += LineFilter::pair(hay.get(at..)?, pair.first, pair.second, pair.ascii)?;
+                        if pair.accepts(hay, at) { return Some(at); }
+                        at += 1;
+                    }
+                }
                 LineFilter::EndByte(b) => return memchr::memchr(*b, hay.get(from..)?).map(|i| from + i),
                 LineFilter::Suffix(f) => f,
             };
@@ -528,19 +612,23 @@ impl LineScan<'_> {
     }
 
     pub fn matches_candidate(&self, line: &[u8]) -> bool {
-        self.folded.is_some() || self.re.exact_literal || self.re.ascii_run.is_some() || self.re.is_match(line)
+        self.folded.is_some() || self.re.exact_literal || self.re.ascii_run.is_some()
+            || matches!(&self.re.line_filter, Some(LineFilter::Pair(p)) if p.exact())
+            || self.re.is_match(line)
     }
 }
 
-pub fn can_match_newline(n: &Node) -> bool {
+fn search_mode(n: &Node) -> SearchMode {
     match n {
-        Node::Lit { c, .. } => *c == '\n',
-        Node::Class(r) => class::contains(r, 10),
-        Node::Any { nl } => *nl,
-        Node::Group { node, .. } | Node::Repeat { node, .. } | Node::Around { node, .. } | Node::Atomic(node) => can_match_newline(node),
-        Node::Concat(v) | Node::Alt(v) => v.iter().any(can_match_newline),
-        Node::Backref { .. } => true,
-        _ => false,
+        Node::Lit { c: '\n', .. } | Node::Any { nl: true }
+        | Node::Look(Look::StartText | Look::EndText) => SearchMode::Multiline,
+        Node::Class(r) if class::contains(r, 10) => SearchMode::Multiline,
+        Node::Look(Look::StartLine | Look::EndLine) | Node::Backref { .. } => SearchMode::Anchored,
+        Node::Repeat { max: Some(0), .. } => SearchMode::Line,
+        Node::Group { node, .. } | Node::Repeat { node, .. } | Node::Around { node, .. }
+        | Node::Atomic(node) => search_mode(node),
+        Node::Concat(v) | Node::Alt(v) => v.iter().map(search_mode).max().unwrap_or(SearchMode::Line),
+        _ => SearchMode::Line,
     }
 }
 
@@ -695,7 +783,8 @@ impl Regex {
         let folded = Folded::compile(&node);
         let exact_literal = exact_literal(&node);
         let ascii_run = AsciiRun::compile(&node);
-        let multiline = f.multiline && can_match_newline(&user);
+        let mode = if f.multiline { search_mode(&user) } else { SearchMode::Line };
+        let multiline = mode == SearchMode::Multiline;
         let mut prog = exec::compile(&node, parsed.groups, !multiline)?;
         let dfa = if !exact_literal && folded.is_none() && ascii_run.is_none() &&
             (!prog.has_prefix() || prog.insts.iter().any(|i| matches!(i, exec::Inst::Look(_)))) {
@@ -714,8 +803,12 @@ impl Regex {
         let cheap_pairs = matches!(precheck, precheck::Precheck::Pairs(..))
             && (dfa.is_none() && !exact_literal || pattern.is_ascii()
                 && literal.as_ref().is_some_and(|ls| ls.iter().all(|l| l.ci)));
-        let special = if prog.runs.is_some() && literal.is_none() {
+        let special = if exact_literal && literal.as_ref().is_some_and(|l| l.len() == 1) {
+            literal.as_deref().and_then(literal_pair)
+        } else if prog.runs.is_some() && literal.is_none() {
             None
+        } else if let Some(b) = anchored::Boundary::compile(&node) {
+            Some(Special::Boundary(b))
         } else if let Some(a) = anchored::Anchored::compile(&node) {
             Some(Special::Anchored(a))
         } else if let Some(prefix) = word_prefix(&prog) {
@@ -743,7 +836,7 @@ impl Regex {
             packed::Packed::compile(&prog, if exact_literal { literal.as_deref() } else { None }, &node).map(Special::Packed)
                 .or_else(|| if literal.is_none() { required_pair(&node) } else { None })
         } else { None };
-        Ok(Regex { special, edges: LineEdges::compile(&node), precheck, min_bytes: min_bytes(&node), dfa, multiline, prog, groups: parsed.groups, names: parsed.names, ast: user, literal, exact_literal, shared_prefix, line_filter, folded, ascii_run })
+        Ok(Regex { special, edges: LineEdges::compile(&node), precheck, min_bytes: min_bytes(&node), dfa, mode, prog, groups: parsed.groups, names: parsed.names, ast: user, literal, exact_literal, shared_prefix, line_filter, folded, ascii_run })
     }
 
     pub fn group_index(&self, name: &str) -> Option<usize> {
@@ -755,6 +848,14 @@ impl Regex {
     }
 
     pub fn captures_at(&self, hay: &[u8], start: usize, caps: &mut [Option<usize>]) -> bool {
+        if let Some(Special::Boundary(b)) = self.special {
+            let Some(i) = b.find(hay, start) else { return false };
+            caps.fill(None);
+            for slot in caps.iter_mut().take(2) {
+                *slot = Some(i);
+            }
+            return true;
+        }
         if self.exact_literal && caps.len() <= 2 && start <= hay.len() {
             if let Some([lit]) = self.literal.as_deref() {
                 if !lit.ci {
@@ -772,24 +873,34 @@ impl Regex {
         exec::search(&self.prog, hay, start, caps)
     }
 
-    #[cfg(test)]
     pub fn captures_at_any(&self, hay: &[u8], start: usize, caps: &mut [Option<usize>]) -> bool {
         exec::search_mode(&self.prog, hay, start, caps, false)
     }
 
     pub fn find_at(&self, hay: &[u8], start: usize) -> Option<(usize, usize)> {
         let mut caps = [None, None];
-        if exec::search(&self.prog, hay, start, &mut caps) {
+        if self.captures_at(hay, start, &mut caps) {
             Some((caps[0].unwrap(), caps[1].unwrap()))
         } else {
             None
         }
     }
 
+    #[inline]
     pub fn is_match(&self, hay: &[u8]) -> bool {
         if hay.len() < self.min_bytes {
             return false;
         }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(Special::LiteralPair(f)) = &self.special {
+            if hay.len() <= 128 && hay.len() >= f.min_haystack_len() && f.find_prefilter(hay).is_none() {
+                return false;
+            }
+        }
+        self.is_match_inner(hay)
+    }
+
+    fn is_match_inner(&self, hay: &[u8]) -> bool {
         if let Some(edges) = &self.edges {
             if let Some(hit) = edges.check(hay) { return hit; }
         }
@@ -798,6 +909,9 @@ impl Regex {
         }
         if let Some(special) = &self.special {
             let hit = match special {
+                #[cfg(target_arch = "x86_64")]
+                Special::LiteralPair(_) => None,
+                Special::Boundary(b) => return b.find(hay, 0).is_some(),
                 Special::Anchored(a) => a.search(hay),
                 Special::WordPrefix(f) => {
                     let mut from = 0;
@@ -897,10 +1011,10 @@ impl Regex {
     }
 
     #[cfg(target_arch = "x86_64")]
-    pub fn required_pair(&self) -> Option<([u8; 2], [u8; 2], bool)> {
+    pub fn required_pair(&self) -> Option<&RangePair> {
         if self.folded.is_some() { return None; }
-        match self.line_filter {
-            Some(LineFilter::Pair(a, b, ascii)) => Some((a, b, ascii)),
+        match &self.line_filter {
+            Some(LineFilter::Pair(pair)) => Some(pair),
             _ => None,
         }
     }
@@ -908,6 +1022,25 @@ impl Regex {
     #[cfg(target_arch = "x86_64")]
     pub fn matches_literal_line(&self, line: &[u8]) -> bool {
         self.exact_literal || self.is_match(line)
+    }
+
+    pub fn count_spans(&self) -> bool {
+        if self.mode != SearchMode::Anchored {
+            return false;
+        }
+        if let Node::Concat(nodes) = &self.ast {
+            if matches!(nodes.first(), Some(Node::Look(Look::StartLine)))
+                || self.min_bytes > 0 && matches!(nodes.last(), Some(Node::Look(Look::EndLine)))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn boundary_counts(&self, data: &[u8], invert: bool) -> Option<(u64, u64)> {
+        let Some(Special::Boundary(b)) = self.special else { return None };
+        Some(b.counts(data, invert, self.mode == SearchMode::Anchored))
     }
 
     pub fn line_scan(&self, data: &[u8]) -> Option<LineScan<'_>> {
@@ -1010,6 +1143,115 @@ pub fn find_lit(lit: &[u8], ci: bool, hay: &[u8], from: usize) -> Option<usize> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multiline_scope_follows_nested_patterns() {
+        let flags = Flags { multiline: true, pcre: true, ..Flags::default() };
+        for (pattern, mode) in [
+            (r"abc[0-9]+", SearchMode::Line),
+            (r"^$", SearchMode::Anchored),
+            (r"^(?:abc)?", SearchMode::Anchored),
+            (r"(?:foo|a*$)", SearchMode::Anchored),
+            (r"^\n{0}$", SearchMode::Anchored),
+            (r"^([a-z]+)\1$", SearchMode::Anchored),
+            (r"^(foo\n)\1", SearchMode::Multiline),
+            (r"^\s*$", SearchMode::Multiline),
+            (r"^(?:a|b\nc)?$", SearchMode::Multiline),
+            (r"(?s:^.*$)", SearchMode::Multiline),
+            (r"\Afoo", SearchMode::Multiline),
+            (r"foo\z", SearchMode::Multiline),
+        ] {
+            let re = Regex::new(pattern, flags).unwrap();
+            assert_eq!(re.mode, mode, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn line_boundaries_agree_with_vm() {
+        for pattern in ["^", "$", "^$", "^|$", "$|^"] {
+            let re = Regex::new(pattern, Flags { multiline: true, ..Flags::default() }).unwrap();
+            for n in 1..256usize {
+                let hay: Vec<_> = (0..n.ilog2()).map(|i| if n & (1 << i) == 0 { b'a' } else { b'\n' }).collect();
+                for start in 0..=hay.len() + 1 {
+                    let mut caps = [None; 2];
+                    let want = exec::search(&re.prog, &hay, start, &mut caps)
+                        .then(|| (caps[0].unwrap(), caps[1].unwrap()));
+                    assert_eq!(re.find_at(&hay, start), want, "{pattern} {hay:?} {start}");
+                }
+                let mut lines = 0;
+                let mut matches = 0;
+                let mut inverted = 0;
+                for raw in hay.split_inclusive(|&b| b == b'\n') {
+                    let line = raw.strip_suffix(b"\n").unwrap_or(raw);
+                    let mut at = 0;
+                    let mut found = false;
+                    let mut caps = [None; 2];
+                    while exec::search(&re.prog, line, at, &mut caps) {
+                        found = true;
+                        at = caps[1].unwrap() + 1;
+                        matches += u64::from(at <= raw.len());
+                    }
+                    lines += u64::from(found);
+                    inverted += u64::from(!found);
+                }
+                assert_eq!(re.boundary_counts(&hay, false), Some((lines, matches)), "{pattern} {hay:?}");
+                assert_eq!(re.boundary_counts(&hay, true), Some((inverted, inverted)));
+            }
+        }
+    }
+
+    #[test]
+    fn filtered_matches_preserve_boundaries_and_unicode() {
+        for pattern in [
+            r"\b(?:return|throw)\s+[^;]{1,80};", r"(?:alpha|beta)\w+\?",
+            r"\b(?:left|right|a)\b", r"\b(?:left|right)\b",
+            "[٠-٩]+", "[😀-🙏]", "[А-Яа-я]{2,}", "[α-ω]+",
+        ] {
+            let re = Regex::new(pattern, Flags::default()).unwrap();
+            for len in [0, 1, 15, 16, 31, 32, 63, 64, 127, 128, 255] {
+                let mut hay = vec![b' '; len];
+                for tail in [
+                    "return x;", "return x", "throw 名;", "areturn x;", "alphaβ?", "betaβ",
+                    "left", "πright", " a", "ع٠", "٩", "😀", "🚀", "λ", "ЖЦ",
+                ] {
+                    hay.truncate(len);
+                    hay.extend_from_slice(tail.as_bytes());
+                    assert_eq!(re.is_match(&hay), re.find_at(&hay, 0).is_some(), "{pattern} {tail} at {len}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn single_literals_agree_with_vm_on_short_lines_and_tails() {
+        for len in [1usize, 2, 8, 15, 16, 17, 18, 21, 31, 32, 33, 48, 65, 127, 128, 129, 256] {
+            let needle = "abacabadabacaba_".repeat(len.div_ceil(16));
+            let needle = &needle[..len];
+            let re = Regex::new(needle, Flags::default()).unwrap();
+            let check = |line: &[u8]| {
+                assert_eq!(re.is_match(line), re.find_at(line, 0).is_some(), "{needle} {line:?}");
+            };
+            check(&needle.as_bytes()[..len - 1]);
+            for start in 0..=130 {
+                let mut line = vec![0xff; start];
+                line.extend_from_slice(needle.as_bytes());
+                check(&line);
+                line.extend_from_slice(b" xyz");
+                check(&line);
+                line[start + len - 1] ^= 1;
+                check(&line);
+            }
+        }
+        for needle in ["aaaaaaaaaaaaaaaaaaaaab", "κείμενο_текст_🚀", "ééééééééé"] {
+            let re = Regex::new(needle, Flags::default()).unwrap();
+            for n in [0, 1, 15, 16, 31, 32, 47, 64, 97, 128, 512, 4096] {
+                let mut line = vec![b'a'; n];
+                assert_eq!(re.is_match(&line), re.find_at(&line, 0).is_some());
+                line.extend_from_slice(needle.as_bytes());
+                assert_eq!(re.is_match(&line), re.find_at(&line, 0).is_some());
+            }
+        }
+    }
 
     #[test]
     fn boolean_matches_full_vm() {

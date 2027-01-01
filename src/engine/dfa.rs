@@ -9,6 +9,7 @@ pub(super) struct Dfa {
     transitions: Vec<u16>,
     at_end: u64,
     line_anchor: bool,
+    leading_boundary: bool,
     starts: Starts,
 }
 
@@ -172,8 +173,8 @@ impl Dfa {
             }
             transitions.extend(row.map(|s| (s as u16) << 8));
         }
-        let starts = Starts::compile(first.filter(|_| !anchored && initial & word == 0));
-        Some(Self { transitions, at_end, line_anchor, starts })
+        let starts = Starts::compile(first.filter(|_| !anchored));
+        Some(Self { transitions, at_end, line_anchor, starts, leading_boundary: initial & word != 0 })
     }
 
     pub(super) fn is_match(&self, hay: &[u8]) -> Option<bool> {
@@ -181,6 +182,7 @@ impl Dfa {
             return None;
         }
         let Some(from) = self.starts.find(hay) else { return Some(false) };
+        let from = from.saturating_sub(usize::from(self.leading_boundary));
         let mut state = 0;
         for &b in &hay[from..] {
             let next = self.transitions[state + b as usize];
@@ -194,5 +196,27 @@ impl Dfa {
             state = next as usize;
         }
         Some(self.at_end & (1 << (state >> 8)) != 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Flags, Regex};
+
+    #[test]
+    fn skipped_prefix_preserves_word_boundaries() {
+        for pattern in [r"\b[0-9]+[a-z]+\b", r"\b[ab]", r"\b[0-9]+|[a-b]", r"\b[0-9]*\b"] {
+            let re = Regex::new(pattern, Flags::default()).unwrap();
+            let dfa = re.dfa.as_ref().unwrap();
+            for prefix in ["", "α", "я ", "漢", "!", "_", "   x", "???", "😀", "é", "a ", " "] {
+                for tail in ["", "a", "9kg", "2", "12ab", "4! 6ms", "ab", " word "] {
+                    let input = format!("{prefix}{tail}");
+                    let h = input.as_bytes();
+                    if let Some(result) = dfa.is_match(h) {
+                        assert_eq!(result, re.find_at(h, 0).is_some(), "{pattern} on {input:?}");
+                    }
+                }
+            }
+        }
     }
 }

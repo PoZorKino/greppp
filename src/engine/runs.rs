@@ -128,6 +128,27 @@ fn word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+#[inline]
+fn ascii_line(h: &[u8]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if h.len() >= 16 {
+        use std::arch::x86_64::*;
+        let last = h.len() - 16;
+        let mut i = 0;
+        loop {
+            let invalid = unsafe {
+                let v = _mm_loadu_si128(h[i..].as_ptr().cast());
+                let lf = _mm_cmpeq_epi8(v, _mm_set1_epi8(b'\n' as i8));
+                _mm_movemask_epi8(_mm_or_si128(v, lf))
+            };
+            if invalid != 0 { return false; }
+            if i == last { return true; }
+            i = (i + 16).min(last);
+        }
+    }
+    h.iter().all(|&b| b < 128 && b != b'\n')
+}
+
 impl Program {
     pub(super) fn compile(node: &Node) -> Option<Self> {
         let Node::Concat(nodes) = ungroup(node) else { return None };
@@ -217,11 +238,13 @@ impl Program {
 
     pub(super) fn is_match(&self, h: &[u8]) -> Option<bool> {
         if let Some((a, b)) = self.required {
-            if memchr::memchr2(a, b, h).is_none() { return Some(false); }
+            let found = if a == b { memchr::memchr(a, h) } else { memchr::memchr2(a, b, h) };
+            if found.is_none() { return Some(false); }
         }
         if self.whole_chars {
-            if memchr::memchr(b'\n', h).is_some() { return None; }
             let Op::Run { min, max, .. } = self.code[self.entry] else { unreachable!() };
+            if ascii_line(h) { return Some((min..=max).contains(&h.len())); }
+            if memchr::memchr(b'\n', h).is_some() { return None; }
             return Some(std::str::from_utf8(h).is_ok_and(|s| (min..=max).contains(&s.chars().count())));
         }
         if self.token {
@@ -239,9 +262,7 @@ impl Program {
             }
             return Some((*min..=*max).contains(&count));
         }
-        if !h.is_ascii() || memchr::memchr(b'\n', h).is_some() {
-            return None;
-        }
+        if !ascii_line(h) { return None; }
         if self.single_word_run {
             let Op::Run { set, min, .. } = &self.code[self.entry] else { unreachable!() };
             let mut end = *min;
@@ -354,6 +375,35 @@ impl Adjacent {
 mod tests {
     use super::*;
     use crate::engine::{Flags, Regex};
+
+    #[test]
+    fn ascii_line_checks_all_lanes_and_tails() {
+        for len in 0..=96 {
+            let mut bytes = vec![b' '; len];
+            assert!(ascii_line(&bytes));
+            for i in 0..len {
+                for b in [0, 9, 10, 13, 127, 128, 255] {
+                    bytes[i] = b;
+                    assert_eq!(ascii_line(&bytes), b < 128 && b != 10, "len={len}, i={i}, b={b}");
+                }
+                bytes[i] = b' ';
+            }
+        }
+    }
+
+    #[test]
+    fn whole_chars_counts_scalars_and_defers_newlines() {
+        let re = Regex::new(r"^.{16,32}$", Flags::default()).unwrap();
+        let vm = Program::compile(&re.ast).unwrap();
+        assert!(vm.whole_chars);
+        for len in [15, 16, 17, 31, 32, 33] {
+            for c in ["a", "ä", "名", "🚀"] {
+                assert_eq!(vm.is_match(c.repeat(len).as_bytes()), Some((16..=32).contains(&len)));
+            }
+        }
+        assert_eq!(vm.is_match(b"0123456789abcdef\n"), None);
+        assert_eq!(vm.is_match(b"0123456789abcdef\xff"), Some(false));
+    }
 
     #[test]
     fn overlapping_starts_are_bounded() {

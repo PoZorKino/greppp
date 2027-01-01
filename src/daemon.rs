@@ -1,6 +1,6 @@
+use crate::names;
 use crate::scan::{self, mtime_of, rel_string, walk_builder};
 use crate::seg::{Builder, Doc, DELETED};
-use crate::names;
 use crate::store::{self, cache_dir, Config, Store};
 use anyhow::{bail, Result};
 use notify::event::{AccessKind, AccessMode, ModifyKind};
@@ -16,6 +16,41 @@ const SETTLE: Duration = Duration::from_millis(100);
 const MAX_BATCH: Duration = Duration::from_secs(1);
 const RESCAN_ROOTS: Duration = Duration::from_secs(5);
 const POLL_EVERY: Duration = Duration::from_secs(30);
+const CONTENT_RESCAN_MIN: Duration = Duration::from_secs(5);
+const NAMES_RESCAN_MIN: Duration = Duration::from_secs(10);
+const MAX_COOLDOWN: Duration = Duration::from_secs(600);
+const FAIL_BACKOFF_MIN: Duration = Duration::from_secs(60);
+const FAIL_BACKOFF_MAX: Duration = Duration::from_secs(600);
+
+fn adaptive_cooldown(min: Duration, elapsed: Duration) -> Duration {
+    min.max(elapsed.saturating_mul(20)).min(MAX_COOLDOWN)
+}
+
+#[derive(Default)]
+struct RetryMap {
+    entries: HashMap<PathBuf, (Instant, Duration)>,
+}
+
+impl RetryMap {
+    fn ready(&self, path: &Path) -> bool {
+        self.entries.get(path).map(|(next, _)| Instant::now() >= *next).unwrap_or(true)
+    }
+
+    fn fail(&mut self, path: PathBuf) -> bool {
+        let first = !self.entries.contains_key(&path);
+        let backoff = self
+            .entries
+            .get(&path)
+            .map(|(_, b)| b.saturating_mul(2).min(FAIL_BACKOFF_MAX))
+            .unwrap_or(FAIL_BACKOFF_MIN);
+        self.entries.insert(path, (Instant::now() + backoff, backoff));
+        first
+    }
+
+    fn clear(&mut self, path: &Path) {
+        self.entries.remove(path);
+    }
+}
 
 pub(crate) struct Filter {
     cfg: Config,
@@ -81,14 +116,22 @@ impl Filter {
 
 struct Root {
     store: Store,
-    live: HashMap<String, (u64, i64)>,
+    live: BTreeMap<String, (u64, i64)>,
     filter: Filter,
+    polled: bool,
+    dirty: bool,
+    last_rescan: Instant,
+    rescan_cooldown: Duration,
     _lock: File,
 }
 
 impl Root {
     fn stale(&self, rel: &str, m: &Metadata) -> bool {
         self.live.get(rel) != Some(&(m.len(), mtime_of(m)))
+    }
+
+    fn prefix_keys<'a>(&'a self, pre: &'a str) -> impl Iterator<Item = &'a String> {
+        self.live.range(pre.to_string()..).take_while(move |(k, _)| k.starts_with(pre)).map(|(k, _)| k)
     }
 
     fn log(&self, what: &str, t: Instant) {
@@ -105,9 +148,22 @@ impl Root {
         let t = Instant::now();
         self.filter.children.clear();
         let d = self.store.reconcile()?;
-        self.live = self.store.live();
+        self.live = self.store.live().into_iter().collect();
+        let elapsed = t.elapsed();
+        self.last_rescan = Instant::now();
+        self.rescan_cooldown = adaptive_cooldown(if self.polled { POLL_EVERY } else { CONTENT_RESCAN_MIN }, elapsed);
+        self.dirty = false;
         self.log(&format!("rescan +{} ~{} -{}", d.added, d.changed, d.removed), t);
         Ok(())
+    }
+
+    fn request_rescan(&mut self) -> Result<()> {
+        if self.last_rescan.elapsed() >= self.rescan_cooldown {
+            self.reconcile()
+        } else {
+            self.dirty = true;
+            Ok(())
+        }
     }
 
     fn handle(&mut self, paths: &BTreeMap<PathBuf, bool>, rescan: bool) -> Result<()> {
@@ -118,17 +174,17 @@ impl Root {
             .filter(|(p, _)| p.starts_with(&root) && !p.starts_with(&cache))
             .map(|(p, c)| (p, *c))
             .collect();
-        if rescan {
-            return self.reconcile();
-        }
-        if mine.is_empty() {
-            return Ok(());
-        }
-        let ignore_changed = mine.iter().any(|(p, _)| {
+        let ignore_changed = !self.store.cfg.no_ignore && mine.iter().any(|(p, _)| {
             matches!(p.file_name().and_then(|n| n.to_str()), Some(".gitignore" | ".ignore" | ".rgignore"))
         });
         if ignore_changed {
             return self.reconcile();
+        }
+        if rescan {
+            return self.request_rescan();
+        }
+        if mine.is_empty() {
+            return Ok(());
         }
 
         let t = Instant::now();
@@ -147,7 +203,7 @@ impl Root {
             match std::fs::symlink_metadata(p) {
                 Ok(m) if m.is_file() && crate::store::exact_case_exists(p) => {
                     let pre = format!("{rel}/");
-                    tomb.extend(self.live.keys().filter(|k| k.starts_with(&pre)).cloned());
+                    tomb.extend(self.prefix_keys(&pre).cloned());
                     if self.filter.allowed(p) {
                         if self.stale(&rel, &m) {
                             upsert.insert(p.clone());
@@ -171,7 +227,7 @@ impl Root {
                                 }
                             }
                         }
-                        tomb.extend(self.live.keys().filter(|k| k.starts_with(&pre) && !seen.contains(*k)).cloned());
+                        tomb.extend(self.prefix_keys(&pre).filter(|k| !seen.contains(*k)).cloned());
                     }
                 }
                 _ => {
@@ -179,7 +235,7 @@ impl Root {
                         tomb.insert(rel.clone());
                     }
                     let pre = format!("{rel}/");
-                    tomb.extend(self.live.keys().filter(|k| k.starts_with(&pre)).cloned());
+                    tomb.extend(self.prefix_keys(&pre).cloned());
                 }
             }
         }
@@ -205,10 +261,50 @@ impl Root {
     }
 }
 
-fn relevant(e: &notify::Result<Event>) -> bool {
+struct NamesWatch {
+    logger: names::Logger,
+    polled: bool,
+    dirty: bool,
+    last_rescan: Instant,
+    rescan_cooldown: Duration,
+}
+
+impl NamesWatch {
+    fn rebuild(&mut self) -> Result<()> {
+        let t = Instant::now();
+        self.logger.rebuild()?;
+        let elapsed = t.elapsed();
+        self.last_rescan = Instant::now();
+        self.rescan_cooldown = adaptive_cooldown(if self.polled { POLL_EVERY } else { NAMES_RESCAN_MIN }, elapsed);
+        self.dirty = false;
+        Ok(())
+    }
+
+    fn request_rebuild(&mut self) -> Result<()> {
+        if self.last_rescan.elapsed() >= self.rescan_cooldown {
+            self.rebuild()
+        } else {
+            self.dirty = true;
+            Ok(())
+        }
+    }
+}
+
+fn relevant(e: &notify::Result<Event>, cache: &Path) -> bool {
     match e {
         Err(_) => true,
-        Ok(ev) => ev.need_rescan() || !matches!(ev.kind, EventKind::Access(a) if a != AccessKind::Close(AccessMode::Write)),
+        Ok(ev) => {
+            if ev.need_rescan() {
+                return true;
+            }
+            if matches!(ev.kind, EventKind::Access(a) if a != AccessKind::Close(AccessMode::Write)) {
+                return false;
+            }
+            if !ev.paths.is_empty() && ev.paths.iter().all(|p| p.starts_with(cache)) {
+                return false;
+            }
+            true
+        }
     }
 }
 
@@ -232,54 +328,125 @@ fn limit_note(root: &Path) {
     );
 }
 
-fn add_content(sd: &Path, watcher: &mut notify::RecommendedWatcher, roots: &mut Vec<Root>, polled: &mut Vec<PathBuf>) {
+fn add_content(
+    sd: &Path,
+    watcher: &mut notify::RecommendedWatcher,
+    roots: &mut Vec<Root>,
+    failed: &mut RetryMap,
+) {
+    if roots.iter().any(|r| r.store.dir == sd) {
+        return;
+    }
     let Ok(store) = Store::open(sd) else { return };
-    if roots.iter().any(|r| r.store.cfg.root == store.cfg.root) {
+    let root = store.cfg.root.clone();
+    if roots.iter().any(|r| r.store.cfg.root == root) || !failed.ready(&root) {
+        return;
+    }
+    if !root.is_dir() {
+        if failed.fail(root.clone()) {
+            eprintln!("skip {}: No path was found.", root.display());
+        }
         return;
     }
     let Some(lock) = store.daemon_lock() else {
-        eprintln!("skip {}: another daemon is watching it", store.cfg.root.display());
+        if failed.fail(root.clone()) {
+            eprintln!("skip {}: another daemon is watching it", root.display());
+        }
         return;
     };
-    if let Err(e) = watcher.watch(&store.cfg.root, RecursiveMode::Recursive) {
+    let mut polled = false;
+    if let Err(e) = watcher.watch(&root, RecursiveMode::Recursive) {
         if watch_limit(&e) {
-            limit_note(&store.cfg.root);
-            polled.push(store.cfg.root.clone());
+            limit_note(&root);
+            polled = true;
         } else {
-            eprintln!("skip {}: {e}", store.cfg.root.display());
+            if failed.fail(root.clone()) {
+                eprintln!("skip {}: {e}", root.display());
+            }
             return;
         }
     }
+    failed.clear(&root);
     let filter = Filter::new(store.cfg.clone());
-    let live = store.live();
-    let mut r = Root { store, live, filter, _lock: lock };
+    let mut r = Root {
+        store,
+        live: BTreeMap::new(),
+        filter,
+        polled,
+        dirty: false,
+        last_rescan: Instant::now(),
+        rescan_cooldown: if polled { POLL_EVERY } else { CONTENT_RESCAN_MIN },
+        _lock: lock,
+    };
     if let Err(e) = r.reconcile() {
         eprintln!("gpp: {e:#}");
+        r.live = r.store.live().into_iter().collect();
     }
     roots.push(r);
 }
 
-fn add_names(root: &Path, watcher: &mut notify::RecommendedWatcher, loggers: &mut Vec<names::Logger>, polled: &mut Vec<PathBuf>) {
-    if loggers.iter().any(|l| l.root == root) {
+fn add_names(
+    root: &Path,
+    watcher: &mut notify::RecommendedWatcher,
+    loggers: &mut Vec<NamesWatch>,
+    failed: &mut RetryMap,
+) {
+    if loggers.iter().any(|l| l.logger.root == root) || !failed.ready(root) {
         return;
     }
-    let t = Instant::now();
-    match names::Logger::start(root) {
-        Ok(Some(l)) => {
-            if let Err(e) = watcher.watch(root, RecursiveMode::Recursive) {
-                if watch_limit(&e) {
-                    limit_note(root);
-                    polled.push(root.to_path_buf());
-                } else {
-                    eprintln!("skip names {}: {e}", root.display());
-                    return;
-                }
-            }
-            eprintln!("[{}] names live ({:.0} ms)", root.display(), t.elapsed().as_secs_f64() * 1000.0);
-            loggers.push(l);
+    if !root.is_dir() {
+        if failed.fail(root.to_path_buf()) {
+            eprintln!("skip names {}: {} is not a directory", root.display(), root.display());
         }
-        Ok(None) => eprintln!("skip names {}: another daemon is watching it", root.display()),
-        Err(e) => eprintln!("skip names {}: {e:#}", root.display()),
+        return;
+    }
+    let lock = match names::Logger::lock(root) {
+        Ok(Some(l)) => l,
+        Ok(None) => {
+            if failed.fail(root.to_path_buf()) {
+                eprintln!("skip names {}: another daemon is watching it", root.display());
+            }
+            return;
+        }
+        Err(e) => {
+            if failed.fail(root.to_path_buf()) {
+                eprintln!("skip names {}: {e:#}", root.display());
+            }
+            return;
+        }
+    };
+    let mut polled = false;
+    if let Err(e) = watcher.watch(root, RecursiveMode::Recursive) {
+        if watch_limit(&e) {
+            limit_note(root);
+            polled = true;
+        } else {
+            if failed.fail(root.to_path_buf()) {
+                eprintln!("skip names {}: {e}", root.display());
+            }
+            return;
+        }
+    }
+    let t = Instant::now();
+    match names::Logger::start_locked(root, lock) {
+        Ok(logger) => {
+            failed.clear(root);
+            let elapsed = t.elapsed();
+            eprintln!("[{}] names live ({:.0} ms)", root.display(), elapsed.as_secs_f64() * 1000.0);
+            loggers.push(NamesWatch {
+                logger,
+                polled,
+                dirty: false,
+                last_rescan: Instant::now(),
+                rescan_cooldown: adaptive_cooldown(if polled { POLL_EVERY } else { NAMES_RESCAN_MIN }, elapsed),
+            });
+        }
+        Err(e) => {
+            let _ = watcher.unwatch(root);
+            if failed.fail(root.to_path_buf()) {
+                eprintln!("skip names {}: {e:#}", root.display());
+            }
+        }
     }
 }
 
@@ -293,6 +460,7 @@ fn is_cookie(e: &notify::Result<Event>) -> bool {
 }
 
 pub fn run(dirs: Vec<PathBuf>) -> Result<i32> {
+    scan::background_priority();
     let mut store_dirs = Vec::new();
     let pinned = !dirs.is_empty();
     if dirs.is_empty() {
@@ -328,16 +496,17 @@ pub fn run(dirs: Vec<PathBuf>) -> Result<i32> {
         let _ = tx.send(res);
     })?;
 
+    let cache = cache_dir();
     let mut roots: Vec<Root> = Vec::new();
-    let mut loggers: Vec<names::Logger> = Vec::new();
-    let mut polled: Vec<PathBuf> = Vec::new();
-    let mut last_poll = Instant::now();
+    let mut loggers: Vec<NamesWatch> = Vec::new();
+    let mut failed_content = RetryMap::default();
+    let mut failed_names = RetryMap::default();
     for sd in &store_dirs {
-        add_content(sd, &mut watcher, &mut roots, &mut polled);
+        add_content(sd, &mut watcher, &mut roots, &mut failed_content);
     }
     if !pinned {
         for r in names::all_roots() {
-            add_names(&r, &mut watcher, &mut loggers, &mut polled);
+            add_names(&r, &mut watcher, &mut loggers, &mut failed_names);
         }
     }
     if roots.is_empty() && loggers.is_empty() {
@@ -350,22 +519,23 @@ pub fn run(dirs: Vec<PathBuf>) -> Result<i32> {
         if !pinned && last_scan.elapsed() > RESCAN_ROOTS {
             last_scan = Instant::now();
             for sd in store::all() {
-                add_content(&sd, &mut watcher, &mut roots, &mut polled);
+                add_content(&sd, &mut watcher, &mut roots, &mut failed_content);
             }
             for r in names::all_roots() {
-                add_names(&r, &mut watcher, &mut loggers, &mut polled);
+                add_names(&r, &mut watcher, &mut loggers, &mut failed_names);
             }
         }
-        if !polled.is_empty() && last_poll.elapsed() > POLL_EVERY {
-            last_poll = Instant::now();
-            for r in roots.iter_mut().filter(|r| polled.contains(&r.store.cfg.root)) {
+        for r in &mut roots {
+            if (r.polled || r.dirty) && r.last_rescan.elapsed() >= r.rescan_cooldown {
                 if let Err(e) = r.reconcile() {
                     eprintln!("gpp: {e:#}");
                 }
             }
-            for l in loggers.iter_mut().filter(|l| polled.contains(&l.root)) {
+        }
+        for l in &mut loggers {
+            if (l.polled || l.dirty) && l.last_rescan.elapsed() >= l.rescan_cooldown {
                 if let Err(e) = l.rebuild() {
-                    eprintln!("gpp: names {}: {e:#}", l.root.display());
+                    eprintln!("gpp: names {}: {e:#}", l.logger.root.display());
                 }
             }
         }
@@ -374,7 +544,7 @@ pub fn run(dirs: Vec<PathBuf>) -> Result<i32> {
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => break,
         };
-        if !relevant(&first) {
+        if !relevant(&first, &cache) {
             continue;
         }
         let started = Instant::now();
@@ -388,7 +558,7 @@ pub fn run(dirs: Vec<PathBuf>) -> Result<i32> {
             }
             match rx.recv_timeout(wait) {
                 Ok(e) => {
-                    if relevant(&e) {
+                    if relevant(&e, &cache) {
                         last = Instant::now();
                         urgent = is_cookie(&e);
                         events.push(e);
@@ -399,7 +569,7 @@ pub fn run(dirs: Vec<PathBuf>) -> Result<i32> {
             }
         }
         while let Ok(e) = rx.try_recv() {
-            if relevant(&e) {
+            if relevant(&e, &cache) {
                 events.push(e);
             }
         }
@@ -424,9 +594,9 @@ pub fn run(dirs: Vec<PathBuf>) -> Result<i32> {
         }
         let list: Vec<(PathBuf, bool)> = paths.iter().map(|(p, c)| (p.clone(), *c)).collect();
         for l in loggers.iter_mut() {
-            let r = if rescan { l.rebuild() } else { l.record(&list).map(|_| ()) };
+            let r = if rescan { l.request_rebuild() } else { l.logger.record(&list).map(|_| ()) };
             if let Err(e) = r {
-                eprintln!("gpp: names {}: {e:#}", l.root.display());
+                eprintln!("gpp: names {}: {e:#}", l.logger.root.display());
             }
         }
         for r in roots.iter_mut() {
