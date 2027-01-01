@@ -32,6 +32,7 @@ patterns = [
     r"https?://", r"ABC_[0-9]+", r"[A-Z]{3,}_[0-9]+", r"[a-z]+:[a-z]+", r"\w+\.rs",
     r"(?:foo|bar)\s+\w+", r"foo|foobaz", r"(?:a|aa)+b", r"\w+=\w+", r"[a-zA-Z_]\w*",
     r"[^:/]+/[^:/]+", r"([a-z]+)([0-9]+)", r"[[:digit:]]+", r"(?:abc|xyz){1,3}",
+    r"^(?:a|ab|abc|abcde)\s+", r"^(abc|x|π)\w{1,4}", r"^(?:abc|a|bar)\s*=\s+\w+",
 ]
 pcre = [
     r"(?<id>[a-z]+):\k<id>", r"(?P<word>[a-z]+)\h+(?P=word)", r"(?'w'[a-z]+):\k'w'",
@@ -137,3 +138,89 @@ with tempfile.TemporaryDirectory() as tmp:
         if results("rg") != results(gpp):
             sys.exit(f"stale size mismatch for {flags}")
     print("changed file sizes and batched output passed")
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp) / "tree"
+    cache = Path(tmp) / "cache"
+    root.mkdir()
+    env.update(GPP_INDEX_DIR=str(cache), GPP_THREADS="3")
+    for n in (0, 1, 65535, 65536, 65537, 262143, 262144, 262145, 1048575, 1048576, 1048577):
+        (root / f"{n}.txt").write_bytes((b"x" * max(n - 8, 0) + b"\nneedle\n")[:n])
+    for cut in (1, 3, 5):
+        start = 262144 - cut
+        (root / f"edge-{cut}").write_bytes(b"x" * (start - 1) + b"\nneedle\n" + b"a" * 1048576)
+    (root / "absent").write_bytes(b"other\n" * 180000)
+    (root / ".git").mkdir()
+    (root / "nested").mkdir()
+    (root / "nested" / ".gitignore").write_text("/excluded\n")
+    (root / "nested" / "excluded").write_text("needle\n")
+    (root / "nested" / "keep").write_text("needle\n" * 12000)
+    (root / "bom").write_bytes(b"\xef\xbb\xbfneedle\n")
+    (root / "wide").write_bytes(("x\n" * 270000 + "needle\n").encode("utf-16"))
+    (root / "data").write_bytes(b"\0needle\n" + b"x\n" * 40000)
+    (root / ".rgignore").write_text("ignored\n")
+    (root / "ignored").write_text("needle\n")
+
+    def plain(tool, *args):
+        flags = ["--no-index"] if tool == gpp else []
+        proc = subprocess.run([tool, "--no-config", *flags, *args, "."], cwd=root, env=env,
+                              capture_output=True, check=True, timeout=15)
+        return sorted(proc.stdout.split(b"\n"))
+
+    for flags in (["-n"], ["-l"], ["-c"], ["-a", "-n"], ["--pre", "cat", "-l"],
+                  ["--sort", "path", "-n"], ["-g", "*.txt", "-n"]):
+        assert plain(gpp, *flags, "needle") == plain("rg", *flags, "needle"), flags
+    for args in (["-n", "needle|needless"], ["-n", r"nee\w+le"], ["-vc", "needle"],
+                 ["--files", "-g", "nested/*"], ["-l", "-g", "nested/*", "needle"]):
+        assert plain(gpp, *args) == plain("rg", *args), args
+    assert not cache.exists()
+    subprocess.run([gpp, "index", "."], cwd=root, env=env, capture_output=True, check=True)
+    (root / "new").write_text("needle\n")
+    before = {p: p.stat().st_mtime_ns for p in cache.rglob("*")}
+    for args in (["--files"], ["-n", "needle"]):
+        assert plain(gpp, *args) == plain("rg", *args)
+    assert before == {p: p.stat().st_mtime_ns for p in cache.rglob("*")}
+    print("plain scans, chunk boundaries, encodings and stale index bypass passed")
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp) / "tree"
+    sub = root / "sub"
+    sub.mkdir(parents=True)
+    env.update(GPP_INDEX_DIR=str(Path(tmp) / "cache"), GPP_THREADS="3")
+    (root / "alpha").write_text("first")
+    (sub / "a.txt").write_text("old")
+    (sub / "π.rs").write_text("test")
+    (root / "binary").write_bytes(b"\0")
+    (root / ".rgignore").write_text("ignored\n")
+    (root / "ignored").touch()
+    with (sub / "large.txt").open("wb") as f:
+        f.write(b"too large\n")
+        f.truncate((256 << 20) + 1)
+
+    def listing(tool, cwd, args):
+        p = subprocess.run([tool, "--no-config", "--files", *args], cwd=cwd, env=env,
+                           capture_output=True, timeout=15)
+        assert p.returncode in (0, 1), p.stderr
+        return p.returncode, p.stdout if "--sort" in args else sorted(p.stdout.split(b"\n"))
+
+    for stage in ("plain", "indexed", "refreshed"):
+        if stage == "refreshed":
+            (sub / "a.txt").unlink()
+            (sub / "new.txt").write_text("added")
+            (root / "alpha").write_text("changed")
+        if stage != "plain":
+            subprocess.run([gpp, "index", "."], cwd=root, env=env, check=True, capture_output=True)
+        for cwd in [root, sub]:
+            paths = [[], ["."], ["./"], [str(cwd)], ["-g", "*.txt"], ["-t", "rust"], ["-g", "absent"]]
+            if cwd == root:
+                paths += [["sub"], ["./sub/"], ["alpha", "sub"], ["sub", "alpha"]]
+            for path in paths:
+                for sort in ([], ["--sort", "path"]):
+                    args = sort + path
+                    assert listing(gpp, cwd, args) == listing("rg", cwd, args), (stage, cwd, args)
+        if Path("/dev/full").is_char_device():
+            with open("/dev/full", "wb") as full:
+                p = subprocess.run([gpp, "--no-config", "--files", "."], cwd=root, env=env,
+                                   stdout=full, stderr=subprocess.PIPE, timeout=15)
+                assert p.returncode == 2 and p.stderr, (stage, p.returncode)
+    print("plain, indexed and refreshed file lists matched ripgrep")

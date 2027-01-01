@@ -32,29 +32,78 @@ const HIT: &str = "\x1b[0m\x1b[1m\x1b[31m";
 const RESET: &str = "\x1b[0m";
 const CHUNK: usize = 64 * 1024;
 
-pub enum Data {
+pub enum Data<'a> {
+    Buffered(&'a [u8]),
     Owned(Vec<u8>),
     Mapped(memmap2::Mmap),
 }
 
-impl std::ops::Deref for Data {
+impl std::ops::Deref for Data<'_> {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         match self {
+            Data::Buffered(b) => b,
             Data::Owned(v) => v,
             Data::Mapped(m) => m,
         }
     }
 }
 
-pub fn load(o: &Opts, path: &Path, hint: Option<u64>, scratch: &mut Vec<u8>) -> Option<Data> {
+pub enum FileSize<'a> {
+    Unknown,
+    Indexed(u64),
+    Limit(u64, Option<&'a memchr::memmem::Finder<'static>>),
+}
+
+fn contains_literal(mut reader: impl Read, buf: &mut [u8], finder: &memchr::memmem::Finder<'_>) -> std::io::Result<bool> {
+    let keep = finder.needle().len() - 1;
+    let mut used = buf.len();
+    loop {
+        if finder.find(&buf[..used]).is_some() { return Ok(true); }
+        buf.copy_within(used - keep..used, 0);
+        match reader.read(&mut buf[keep..]) {
+            Ok(0) => return Ok(false),
+            Ok(n) => used = keep + n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => used = keep,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+pub fn load<'a>(o: &Opts, path: &Path, size: FileSize<'_>, scratch: &'a mut Vec<u8>) -> Option<Data<'a>> {
     let raw = if let Some(cmd) = &o.pre {
+        if let FileSize::Limit(max, _) = size {
+            if path.metadata().ok()?.len() > max { return None; }
+        }
         Data::Owned(std::process::Command::new(cmd).arg(path).stdin(std::process::Stdio::null()).output().ok()?.stdout)
     } else {
-        let f = std::fs::File::open(path).ok()?;
-        let len = match hint {
-            Some(n) if n < 1 << 20 => n as usize,
-            _ => f.metadata().ok()?.len() as usize,
+        let mut f = std::fs::File::open(path).ok()?;
+        let len = match size {
+            FileSize::Limit(max, filter) => {
+                scratch.resize(BLOCK, 0);
+                let mut used = 0;
+                while used < BLOCK {
+                    match f.read(&mut scratch[used..]) {
+                        Ok(0) => return Some(transcode(o, Data::Buffered(&scratch[..used]))),
+                        Ok(n) => used += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => return None,
+                    }
+                    if used as u64 > max { return None; }
+                }
+                let raw = o.encoding.is_none() && !scratch.starts_with(&[0xff, 0xfe]) && !scratch.starts_with(&[0xfe, 0xff]);
+                if !o.text && raw && memchr::memchr(0, &scratch[..CHUNK]).is_some() {
+                    return None;
+                }
+                let n = f.metadata().ok()?.len();
+                if n > max { return None; }
+                if let Some(finder) = filter.filter(|_| raw && n >= 1 << 20) {
+                    if !contains_literal((&f).take(max - BLOCK as u64), scratch, finder).ok()? { return None; }
+                }
+                n
+            }
+            FileSize::Indexed(n) if n < 1 << 20 => n,
+            _ => f.metadata().ok()?.len(),
         };
         if len >= 1 << 20 {
             let m = unsafe { memmap2::Mmap::map(&f).ok()? };
@@ -62,16 +111,16 @@ pub fn load(o: &Opts, path: &Path, hint: Option<u64>, scratch: &mut Vec<u8>) -> 
             let _ = m.advise(memmap2::Advice::Sequential);
             Data::Mapped(m)
         } else {
-            scratch.clear();
-            scratch.reserve(len + 1);
+            if !matches!(size, FileSize::Limit(..)) { scratch.clear(); }
+            scratch.reserve((len as usize + 1).saturating_sub(scratch.len()));
             (&f).take(u64::MAX).read_to_end(scratch).ok()?;
-            Data::Owned(std::mem::take(scratch))
+            Data::Buffered(scratch)
         }
     };
     Some(transcode(o, raw))
 }
 
-fn transcode(o: &Opts, raw: Data) -> Data {
+fn transcode<'a>(o: &Opts, raw: Data<'a>) -> Data<'a> {
     if let Some(enc) = o.encoding {
         let (text, _, _) = enc.decode(&raw);
         return Data::Owned(text.into_owned().into_bytes());
@@ -1000,6 +1049,9 @@ unsafe fn numbered_pair(p: &mut Printer<'_>, data: &[u8], pair: &crate::engine::
 }
 
 fn print_blocks(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> Option<(Vec<u8>, bool)> {
+    if !o.invert && re.has_literal() && re.line_scan(data).is_some_and(|mut s| s.next_at(data, 0).is_none()) {
+        return Some((Vec::new(), false));
+    }
     let mut p = Printer { o, re, path, out: Vec::new(), header_done: false };
     #[cfg(target_arch = "x86_64")]
     if o.line_number && !o.invert && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("popcnt") {
@@ -1164,48 +1216,55 @@ fn early_match(o: &Opts, re: &Regex, data: &[u8]) -> Option<bool> {
     Some(false)
 }
 
-pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8>, bool) {
+#[cfg(test)]
+fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8>, bool) {
+    search_file(o, re, data, || path)
+}
+
+pub fn search_file<'a>(o: &Opts, re: &Regex, data: &[u8], name: impl Fn() -> Option<&'a [u8]>) -> (Vec<u8>, bool) {
     if o.multiline && re.mode == SearchMode::Line {
         let mut lo = o.clone();
         lo.multiline = false;
-        return search(&lo, re, data, path);
+        return search_file(&lo, re, data, name);
     }
-    if !o.text && memchr::memchr(0, &data[..data.len().min(CHUNK)]).is_some() {
+    let defer_probe = data.len() < BLOCK && !o.multiline && !o.files_only && !o.quiet && re.mode == SearchMode::Line;
+    let binary = || !o.text && memchr::memchr(0, &data[..data.len().min(CHUNK)]).is_some();
+    if !defer_probe && binary() {
         return (Vec::new(), false);
     }
     if re.mode == SearchMode::Anchored {
-        return stream::search_anchored(o, re, &data[..binary_cut(o, data)], path);
+        return stream::search_anchored(o, re, &data[..binary_cut(o, data)], name());
     }
     if (o.quiet || o.files_only) && !o.multiline && !o.invert && !o.json {
         if let Some(hit) = early_match(o, re, data) {
             if !hit || o.quiet {
                 return (Vec::new(), hit);
             }
-            return (file_output(o, path), true);
+            return (file_output(o, name()), true);
         }
     }
     let count_only = o.count && !o.multiline && !o.quiet && !o.files_only && !o.json;
     if count_only && o.max_count.is_none() && data.len() >= 8 * 1024 * 1024 {
         if let Some(n) = count_large(o, re, data) {
-            return count_output(o, path, n);
+            return count_output(o, name(), n);
         }
     }
     if data.len() >= 8 * 1024 * 1024 && !o.count && !o.multiline && !o.quiet && !o.files_only
         && !o.json && o.max_count.is_none() && o.before == 0 && o.after == 0 {
-        if let Some(result) = print_large(o, re, data, path) {
+        if let Some(result) = print_large(o, re, data, name()) {
             return result;
         }
     }
     if data.len() >= BLOCK && !o.count && !o.multiline && !o.quiet && !o.files_only
         && !o.json && !o.only_matching && o.max_count.is_none() && o.before == 0 && o.after == 0
         && !o.color && o.replace.is_none() {
-        if let Some(result) = print_blocks(o, re, data, path) {
+        if let Some(result) = print_blocks(o, re, data, name()) {
             return result;
         }
     }
     if o.multiline && o.count && !o.invert && !o.quiet && !o.files_only && !o.json && o.max_count.is_none() {
         if let Some(n) = re.multiline_count(&data[..binary_cut(o, data)], &mut false) {
-            return count_output(o, path, n);
+            return count_output(o, name(), n);
         }
     }
     let mut scan = if o.multiline { None } else { re.line_scan(data) };
@@ -1217,14 +1276,15 @@ pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8
         },
         None => None,
     };
+    if defer_probe && binary() { return (Vec::new(), false); }
     let d = &data[..binary_cut(o, data)];
     if count_only {
         if o.max_count.is_none() {
             if let Some((lines, _)) = re.fast_counts(d, o.invert) {
-                return count_output(o, path, lines);
+                return count_output(o, name(), lines);
             }
         }
-        return count_output(o, path, visit_lines(o, re, d, scan, first, |_| {}));
+        return count_output(o, name(), visit_lines(o, re, d, scan, first, |_| {}));
     }
     let quiet;
     let options = if o.quiet || o.files_only {
@@ -1243,6 +1303,7 @@ pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8
     if o.quiet || hits.is_empty() && !o.json {
         return (Vec::new(), hit);
     }
+    let path = name();
     let mut p = Printer { o, re, path, out: Vec::new(), header_done: false };
     if o.files_only {
         return (file_output(o, path), hit);

@@ -1226,6 +1226,14 @@ impl Regex {
         self.literal.is_some()
     }
 
+    pub fn file_filter(&self) -> Option<&memchr::memmem::Finder<'static>> {
+        let finder = self.shared_prefix.as_ref().or_else(|| {
+            let [lit] = self.literal.as_deref()? else { return None };
+            lit.finder.as_ref()
+        })?;
+        (3..=128).contains(&finder.needle().len()).then_some(finder)
+    }
+
     pub fn interpolate(&self, caps: &[Option<usize>], hay: &[u8], rep: &[u8], dst: &mut Vec<u8>) {
         let mut i = 0;
         while i < rep.len() {

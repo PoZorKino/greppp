@@ -69,7 +69,7 @@ pub struct SearchArgs {
     pub quiet: bool,
     #[arg(short = 'r', long, value_name = "TEXT", help = "show matches replaced with TEXT ($1, ${name} work), files are not changed")]
     pub replace: Option<String>,
-    #[arg(long, help = "list the files that would be searched, from the index when there is one")]
+    #[arg(long, help = "list matching paths, including binary and large files, using the index when available")]
     pub files: bool,
     #[arg(short = 'm', long, value_name = "NUM")]
     pub max_count: Option<u64>,
@@ -101,6 +101,8 @@ pub struct SearchArgs {
     pub json: bool,
     #[arg(long, help = "rescan changed files before searching")]
     pub fresh: bool,
+    #[arg(long, conflicts_with = "fresh", help = "scan files directly without reading or building an index")]
+    pub no_index: bool,
     #[arg(long)]
     pub stats: bool,
     #[arg(long, default_value = "auto", value_parser = ["auto", "always", "never"])]
@@ -322,14 +324,18 @@ fn sub<T: Parser>(name: &str, args: &[OsString]) -> T {
     T::parse_from(std::iter::once(OsString::from(name)).chain(args[2..].iter().cloned()))
 }
 
+fn start_daemon() {
+    if store::ensure_daemon() && std::io::stderr().is_terminal() {
+        eprintln!("gpp: started the background daemon so indexes stay live (GPP_NO_DAEMON=1 to stop that)");
+    }
+}
+
 fn main() {
     let args: Vec<OsString> = std::env::args_os().collect();
     let first = args.get(1).and_then(|a| a.to_str()).unwrap_or("");
     let repacking = first == "index" && args.iter().any(|arg| arg == "--repack");
-    if !repacking && !matches!(first, "daemon" | "fsmonitor" | "forget" | "list" | "--help" | "-h" | "--version" | "-V" | "") {
-        if store::ensure_daemon() && std::io::stderr().is_terminal() {
-            eprintln!("gpp: started the background daemon so indexes stay live (GPP_NO_DAEMON=1 to stop that)");
-        }
+    if !repacking && matches!(first, "index" | "replace" | "find" | "du") {
+        start_daemon();
     }
     if !matches!(first, "daemon" | "index" | "--help" | "-h" | "--version" | "-V" | "") {
         scan::configure_pool();
@@ -343,7 +349,11 @@ fn main() {
         "find" => tools::find(sub("gpp find", &args)),
         "du" => tools::du(sub("gpp du", &args)),
         "fsmonitor" => tools::fsmonitor(sub("gpp fsmonitor", &args)),
-        _ => search::run(SearchArgs::parse_from(with_config(args))),
+        _ => {
+            let args = SearchArgs::parse_from(with_config(args));
+            if !args.no_index { start_daemon(); }
+            search::run(args)
+        }
     };
     match result {
         Ok(code) => std::process::exit(code),

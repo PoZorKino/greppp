@@ -159,7 +159,9 @@ pub fn walk_builder(cfg: &Config, start: &Path) -> WalkBuilder {
         .require_git(false)
         .threads(threads());
     let cache = cache_dir();
-    wb.filter_entry(move |e| !e.path().starts_with(&cache));
+    if cache.starts_with(start) || start.starts_with(&cache) {
+        wb.filter_entry(move |e| !e.path().starts_with(&cache));
+    }
     wb
 }
 

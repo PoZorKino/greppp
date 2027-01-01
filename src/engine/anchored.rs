@@ -70,6 +70,7 @@ enum Piece {
 }
 
 pub(super) struct Anchored {
+    prefixes: Box<[Vec<u8>]>,
     pieces: Vec<Piece>,
     line_anchor: bool,
     marker: Option<u8>,
@@ -80,9 +81,16 @@ impl Anchored {
         let Node::Concat(items) = node else { return None };
         let [Node::Look(anchor @ (Look::StartLine | Look::StartText)), body @ ..] = items.as_slice() else { return None };
         if body.len() > 64 { return None; }
+        let (prefixes, body) = match body {
+            [group @ Node::Group { .. }, tail @ ..] if super::exact_literal(group) => {
+                let words = super::required(group)?;
+                (words.into_iter().map(|word| word.bytes).collect(), tail)
+            }
+            _ => (Box::default(), body),
+        };
         let mut pieces = Vec::new();
         let mut runs = 0;
-        for item in body {
+        for (i, item) in body.iter().enumerate() {
             let piece = match item {
                 Node::Lit { c, ci: false } if c.is_ascii() => {
                     if let Some(Piece::Literal(bytes)) = pieces.last_mut() {
@@ -91,7 +99,7 @@ impl Anchored {
                     }
                     Piece::Literal(vec![*c as u8])
                 }
-                Node::Repeat { node, min, max: None, .. } => {
+                Node::Repeat { node, min, max, .. } if max.is_none() || i + 1 == body.len() => {
                     let Node::Class(r) = node.as_ref() else { return None };
                     runs += 1;
                     let set = std::array::from_fn(|i| i < 128 && i != 10 && class::contains(r, i as u32));
@@ -108,19 +116,29 @@ impl Anchored {
             }
             pieces.push(piece);
         }
-        if runs < 2 { return None; }
+        if runs < 2 && prefixes.is_empty() { return None; }
         let marker = match pieces.as_slice() {
             [Piece::Run(_, 0), Piece::Literal(bytes), ..] if bytes[0].is_ascii_punctuation() => Some(bytes[0]),
             _ => None,
         };
-        Some(Self { pieces, line_anchor: *anchor == Look::StartLine, marker })
+        Some(Self { prefixes, pieces, line_anchor: *anchor == Look::StartLine, marker })
     }
 
-    pub(super) fn search(&self, mut line: &[u8]) -> Option<bool> {
+    pub(super) fn search(&self, line: &[u8]) -> Option<bool> {
         if let Some(b) = self.marker {
             if memchr::memchr(b, line).is_none() { return Some(false); }
         }
         if self.line_anchor && memchr::memchr(b'\n', line).is_some() { return None; }
+        if self.prefixes.is_empty() { return self.matches_tail(line); }
+        for prefix in &self.prefixes {
+            if let Some(rest) = line.strip_prefix(prefix.as_slice()) {
+                if self.matches_tail(rest)? { return Some(true); }
+            }
+        }
+        Some(false)
+    }
+
+    fn matches_tail(&self, mut line: &[u8]) -> Option<bool> {
         for (i, piece) in self.pieces.iter().enumerate() {
             match piece {
                 Piece::Literal(lit) => {
@@ -145,6 +163,26 @@ impl Anchored {
 #[cfg(test)]
 mod tests {
     use super::super::{Flags, Regex};
+
+    #[test]
+    fn grouped_prefixes_retry_overlapping_alternatives() {
+        for pattern in [
+            r"^(?:a|abc|ab)\s+", r"\A(a|ab|abc)\s{1,3}", r"^(a|abc|ab)[0-9]{2,4}",
+            r"^(?:π|a|ab)!", r"^(?:a|b)\s*=\s+\w+", r"^(?:(ab|b)|a)",
+        ] {
+            for multiline in [false, true] {
+                let re = Regex::new(pattern, Flags { multiline, ..Flags::default() }).unwrap();
+                assert!(super::Anchored::compile(&re.ast).is_some());
+                for line in [
+                    "", "a", "b", "ab", "a ", "ab\t", "abc ", "ac ", "ab12", "abc4", "a12345",
+                    "π!", "ab!", "ab\u{2003}x", "a  = xyz", "b= π", "x\nabc ", "a\nab12", "a\n",
+                ] {
+                    let h = line.as_bytes();
+                    assert_eq!(re.is_match(h), re.find_at(h, 0).is_some(), "{pattern} {line:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn anchored_checks_only_required_prefix() {
