@@ -1,0 +1,8 @@
+corpus	pattern	lines	before_wall_ms	before_cpu_ms	previous_wall_ms	previous_cpu_ms	gpp_wall_ms	gpp_cpu_ms	rg_wall_ms	rg_cpu_ms
+linux	kmem_cache_alloc_node	48	176.78	997.98	146.28	811.34	134.74	764.83	140.84	798.42
+linux	-w EXPORT_SYMBOL_GPL	21272	227.45	980.28	159.90	828.35	138.91	780.37	152.98	819.80
+linux	spin_lock_irqsave\(&.*->lock	5244	183.25	1002.93	162.60	811.32	137.81	777.32	147.28	814.49
+linux	-i drm_atomic_helper_commit	281	187.26	1064.58	152.63	853.77	150.01	836.94	161.72	907.51
+linux	copy_from_user|copy_to_user	7341	192.25	1021.97	198.86	795.07	141.66	794.36	197.58	775.90
+linux	[0-9]{17}	944	206.59	1099.00	163.83	906.81	167.31	909.64	432.18	2390.56
+chromium	RenderFrameHostImpl::GetProcess	2	889.53	4985.86	640.98	3729.79	632.87	3668.48	706.99	4074.68

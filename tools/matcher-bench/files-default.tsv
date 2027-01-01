@@ -1,0 +1,7 @@
+tree	tool	wall_ms	cpu_ms	peak_mib
+linux	previous	38.55	464.89	12.90
+linux	gpp	29.03	334.29	12.50
+linux	rg	42.59	327.95	18.38
+chromium	previous	199.89	2890.54	21.65
+chromium	gpp	148.47	2102.43	21.46
+chromium	rg	248.80	2188.54	78.88

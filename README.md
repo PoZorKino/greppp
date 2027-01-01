@@ -2,7 +2,7 @@
 
 # greppp
 
-**all versions before 1.2.0 are deprecated** (0.1.0, 0.2.0, 0.3.0, 0.4.0, 1.0.0, 1.0.1 and 1.1.0). upgrade to [1.2.0](https://github.com/PoZorKino/greppp/releases/tag/v1.2.0) or newer.
+**all versions before 1.2.0 are deprecated** (0.1.0, 0.2.0, 0.3.0, 0.4.0, 1.0.0, 1.0.1 and 1.1.0). upgrade to [1.3.0](https://github.com/PoZorKino/greppp/releases/tag/v1.3.0) or newer.
 
 indexed grep, file finder and search-and-replace. `gpp` uses a trigram index to skip files that cannot match. `tests/parity.sh` checks search output against ripgrep.
 
@@ -11,6 +11,7 @@ the first search scans files and starts indexing in the background. the daemon k
 ```sh
 gpp 'sendRequest\(.*TL_'
 gpp -i -w nullptr
+gpp --no-index -n needle .
 tail -f app.log | gpp -n 'ERROR|WARN'
 gpp replace old_name new_name --dry-run
 gpp find invoice pdf
@@ -43,7 +44,7 @@ windows builds with `cargo install` and uses the NTFS USN journal if available (
 
 | command | what it does |
 |---|---|
-| `gpp <pattern> [path...]` | search (`rg`-style flags, stdin supported, invalid regex falls back to literal; `--fresh`, `--stats`) |
+| `gpp <pattern> [path...]` | search files or stdin with `rg`-style flags, `--no-index`, `--fresh` and `--stats`. invalid regex falls back to a literal |
 | `gpp replace <pat> <rep> [path...]` | in-place replace on candidate files (`$1`/`${name}`, `--dry-run`) |
 | `gpp find <words>` | Everything-style filename search (`-E` whole index, `-t`, `-x`, `--size`, `--changed`, `-g`, `--regex`) |
 | `gpp du [dir]` | disk usage from the names index (`-d`, `--apparent`, `-n`) |
@@ -66,6 +67,8 @@ Search and indexing respect `.gitignore`, `.ignore` and `.rgignore`. The daemon 
 
 ## indexing
 
+for a one-off search, `gpp --no-index -n needle .` scans the files on disk and skips both the index and daemon startup. `gpp --no-index --files` lists the files directly. file listings include binary files and files over 256 MiB, even when their contents are skipped. both modes respect ignore rules. on a direct scan, an explicit `-g` pattern can include ignored files. omit `--fresh` when using `--no-index`.
+
 `--stats` shows the trigram query and how many files still need a search. the index can narrow down small optional groups like `km(?:em)?_cache`, class repeats like `[A-Z]+ms` and required text in positive lookarounds. the regex engine checks the final matches.
 
 on linux, indexing saves directory metadata. after downtime, `gpp index`, `--fresh` and daemon startup check known files for edits and list changed directories to discover new paths. editing a file can leave its directory timestamp unchanged, so file metadata checks still scale with the number of indexed files. changed ignore rules, missing checkpoints and unsupported layouts trigger a full walk.
@@ -85,6 +88,16 @@ automatic indexing and the daemon use up to two workers per pool by default and 
 without a daemon, `find` and `du` check for stale filename indexes after 30 seconds. a subfolder query then scans just that folder and leaves the parent index alone. `--fresh` refreshes the whole index. `find -E` searches the whole index and refreshes it when stale.
 
 ## benchmarks
+
+### 1.3.0
+
+[seven searches without an index](https://github.com/PoZorKino/greppp/blob/v1.3.0/tools/matcher-bench/README.md#plain-searches-since-120) took 19–39% less time than 1.2.0 on the linux kernel and chromium during 1.3.0 development. the median drop in cpu time was 22%. gpp took less time than ripgrep on 7 of 7 searches in this run.
+
+on chromium, [listing 523,000 files](https://github.com/PoZorKino/greppp/blob/v1.3.0/tools/matcher-bench/README.md#listing-files) with `gpp --files .` took 202 ms without an index and 39 ms with one. `rg --files .` took 277 ms. these are medians of ten runs with six workers and a warm filesystem cache.
+
+the [raw matcher](https://github.com/PoZorKino/greppp/blob/v1.3.0/tools/matcher-bench/race-results.md) beat grep-regex in 228 of 228 cases on the same inputs as the 1.2.0 run. this test compares matching lines already in memory.
+
+### 1.2.0
 
 on the linux kernel tree, 1.2.0 cut the combined cache from **158.0 to 88.7 MiB** (44% smaller). the content index including metadata went from 150.7 to 86.4 MiB. the filename cache went from 7.30 to 2.34 MiB.
 

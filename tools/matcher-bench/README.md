@@ -2,6 +2,52 @@
 
 see the [1.2.0 indexed and plain searches](indexed-1.2.0.tsv), [index build and refresh times](build-1.2.0.tsv), [1.1.0 vs 1.2.0 workloads](workloads-1.2.0.tsv) and [single-file results](large-results.md). [run the indexed search comparison](#indexed-and-plain-searches) on linux.
 
+## plain searches since 1.2.0
+
+a development build of 1.3.0 took 19–39% less time than 1.2.0. the median reduction across queries was 24.8% for elapsed time and 22.3% for cpu time. compared with the previous local build, the median reductions were 7.9% and 2.0%. gpp had a lower elapsed median than ripgrep 16.0.0 on 7 of 7 queries. one query, `[0-9]{17}`, took 2.1% longer than the previous local build. small differences can change between runs. [timings and line counts](plain-results.tsv)
+
+| tree | pattern | 1.2.0 | previous build | current build | rg |
+|---|---|---:|---:|---:|---:|
+| linux | `kmem_cache_alloc_node` | 176.78 ms | 146.28 ms | 134.74 ms | 140.84 ms |
+| linux | `-w EXPORT_SYMBOL_GPL` | 227.45 ms | 159.90 ms | 138.91 ms | 152.98 ms |
+| linux | `spin_lock_irqsave\(&.*->lock` | 183.25 ms | 162.60 ms | 137.81 ms | 147.28 ms |
+| linux | `-i drm_atomic_helper_commit` | 187.26 ms | 152.63 ms | 150.01 ms | 161.72 ms |
+| linux | `copy_from_user\|copy_to_user` | 192.25 ms | 198.86 ms | 141.66 ms | 197.58 ms |
+| linux | `[0-9]{17}` | 206.59 ms | 163.83 ms | 167.31 ms | 432.18 ms |
+| chromium | `RenderFrameHostImpl::GetProcess` | 889.53 ms | 640.98 ms | 632.87 ms | 706.99 ms |
+
+the [runner](plain.py) uses the same [checkouts and queries](#indexed-and-plain-searches) as the release benchmark. the january 1, 2027 run used six workers on a ryzen 7 pro 4750g with a warm filesystem cache. each row reports the median of eight timed runs after one warm-up. the four programs rotate through each position twice. the runner checks sorted output on every pass and fails if an index appears.
+
+the previous build already reused small file buffers and supported `--no-index`. the current build uses shorter paths where possible, batches piped output and checks large files for required literals before mapping them. both local builds use `--no-index`. the runner sets the checkout as `HOME` for all tools to suppress automatic indexing by 1.2.0. omit `--previous` to run with just the released binary, the current build and ripgrep.
+
+~~~sh
+cargo build --release --locked
+taskset -c 0-5 python3 -B tools/matcher-bench/plain.py --before /path/to/gpp-1.2.0 \
+    --previous /path/to/previous/gpp --runs 8 --linux "$HOME/bench/linux" \
+    --chromium "$HOME/bench/chromium" > target/plain.tsv
+~~~
+
+## listing files
+
+with the default thread settings and no index, `gpp --files` in the 1.3.0 development build took 29.03 ms on linux and 148.47 ms on chromium. ripgrep took 42.59 ms and 248.80 ms respectively. these are [seven-run medians](files-default.tsv) with no path argument, a warm filesystem cache and output on tmpfs. a separate launcher recorded peak resident memory with `wait4`. the warm-up compared sorted output byte for byte.
+
+`gpp --files .` lists paths without fetching each file’s size. when an index exists, the default unsorted listing writes names directly from its segments. both modes include binary and oversized files. [wall and cpu timings](files-results.tsv)
+
+| tree | files | previous plain | current plain | rg | previous indexed | current indexed |
+|---|---:|---:|---:|---:|---:|---:|
+| linux | 97,291 | 54.80 ms | 35.17 ms | 45.70 ms | 40.70 ms | 6.78 ms |
+| chromium | 523,000 | 310.44 ms | 201.85 ms | 277.09 ms | 235.35 ms | 38.83 ms |
+
+the [runner](files.py) compares the same two checkouts with ripgrep 16.0.0 and the local build from before the file listing changes. these are medians of ten runs after a warm-up on january 1, 2027 with six workers and a warm filesystem cache. program order rotates. output goes to a regular file on tmpfs. the runner checks sorted output byte for byte after every pass, outside the timer. it builds an isolated index before timing. the two plain scans run with an empty cache.
+
+~~~sh
+cargo build --release --locked
+taskset -c 0-5 python3 tools/matcher-bench/files.py --before /path/to/previous/gpp \
+    --linux "$HOME/bench/linux" --chromium "$HOME/bench/chromium" > target/files.tsv
+~~~
+
+omit `--before` to compare just the current build and ripgrep. use `--implicit` to test `--files` without the final `.`.
+
 ## Raw matcher comparison
 
 See [the combined 228-case run](race-results.md) for the latest full, VM and mixed measurements and [per-pattern timings](race-results.tsv).
