@@ -1,28 +1,26 @@
 # raw matching across 228 comparisons
 
-on january 1, 2027, a development build of 1.3.0 had a lower median time than grep-regex 0.1.14 in **228/228 cases**. the median speedup was 1.760×. both engines selected identical lines on every pass. all case IDs, patterns and hit counts matched [the 1.2.0 run](https://github.com/PoZorKino/greppp/blob/v1.2.0/tools/matcher-bench/race-results.tsv). [current timings](race-results.tsv)
-
-the one loss in 1.2.0 was `^(?:INFO|WARN|DEBUG|ERROR)\s+`. the engine now checks each literal prefix at the anchor before testing the rest of the pattern. the same 4,000 matches took 0.40 ms, down from 0.93 ms. grep-regex took 0.56 ms in this run.
+on january 1, 2027, the engine from [gpp 1.3.0](https://github.com/PoZorKino/greppp/tree/v1.3.0) had a lower median time than grep-regex 0.1.14 in **228/228 cases**. the median speedup was 1.768×. both engines selected identical lines on every pass. the case IDs, patterns, corpus hashes and hit counts matched the [earlier run](https://github.com/PoZorKino/greppp/blob/v1.3.0/tools/matcher-bench/race-results.tsv). [all 228 timings and hit counts](race-results.tsv)
 
 | corpus | suite | faster | median speedup | lowest speedup |
 |---|---|---:|---:|---:|
-| FFmpeg | full | 32/32 | 1.700× | 1.163× |
-| FFmpeg | vm | 8/8 | 2.026× | 1.514× |
-| linux | full | 32/32 | 1.678× | 1.237× |
-| linux | vm | 8/8 | 2.364× | 1.538× |
-| chromium | full | 32/32 | 1.643× | 1.177× |
-| chromium | vm | 8/8 | 2.114× | 1.351× |
-| mixed | wide | 108/108 | 1.895× | 1.124× |
+| FFmpeg | full | 32/32 | 1.617× | 1.122× |
+| FFmpeg | vm | 8/8 | 2.030× | 1.489× |
+| linux | full | 32/32 | 1.654× | 1.222× |
+| linux | vm | 8/8 | 2.385× | 1.526× |
+| chromium | full | 32/32 | 1.639× | 1.164× |
+| chromium | vm | 8/8 | 2.125× | 1.349× |
+| mixed | wide | 108/108 | 1.954× | 1.104× |
 
 the ratio divides the median grep-regex time by the median gpp time. only ratios above 1.000× count as faster. each pattern on each corpus counts once, including zero-hit cases. these suites have been used for tuning. small differences can change between runs.
 
 ## five lowest ratios
 
-- mixed wide 11 scored 1.124× for `[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`
-- mixed wide 32 scored 1.152× for `status\s*:\s*[25]\d\d`
-- mixed wide 9 scored 1.161× for `\buser(?:name|_id)?[=:]\w+`
-- FFmpeg full 7 scored 1.163× for `\d+\.\d+\.\d+`
-- chromium full 2 scored 1.177× for `^\s*#\s*include\s*[<"][^>"]+[>"]`
+- mixed wide 32 scored 1.104× for `status\s*:\s*[25]\d\d`
+- FFmpeg full 7 scored 1.122× for `\d+\.\d+\.\d+`
+- chromium full 2 scored 1.164× for `^\s*#\s*include\s*[<"][^>"]+[>"]`
+- mixed wide 11 scored 1.167× for `[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`
+- mixed wide 33 scored 1.169× for `\b(?:ok|error|pending)\b`
 
 ## method
 

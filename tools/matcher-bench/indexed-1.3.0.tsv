@@ -1,0 +1,8 @@
+corpus	pattern	lines	grep_ms	rg_ms	gpp_plain_ms	gpp_indexed_ms
+linux	kmem_cache_alloc_node	48	1178.70	139.77	137.61	6.02
+linux	-w EXPORT_SYMBOL_GPL	21272	1197.41	151.76	139.28	18.71
+linux	spin_lock_irqsave\(&.*->lock	5244	1075.92	146.80	138.74	12.62
+linux	-i drm_atomic_helper_commit	281	2742.03	159.33	146.93	5.55
+linux	copy_from_user|copy_to_user	7341	1770.37	149.85	138.28	28.52
+linux	[0-9]{17}	944	2296.04	404.02	150.32	129.89
+chromium	RenderFrameHostImpl::GetProcess	2	-	698.24	625.57	15.98

@@ -1,8 +1,28 @@
 # One large file, counts and numbered output
 
+## 1.3.0 against 1.2.0 and ripgrep
+
+on january 1, 2027, gpp 1.3.0 had a lower median elapsed time in 10 of 22 cases against 1.2.0 and 20 of 22 against ripgrep 16.0.0. all three tools returned identical bytes and exit codes in the warm-up. the [raw data](single-results.tsv) includes wall and cpu time. in the table, positive savings mean 1.3.0 took less time.
+
+| mode | faster than 1.2.0 | faster than rg | median time saved vs 1.2.0 | median time saved vs rg |
+|---|---:|---:|---:|---:|
+| count | 5/11 | 9/11 | -0.5% | 3.3% |
+| numbered output | 5/11 | 11/11 | -0.7% | 20.2% |
+
+ripgrep was faster on two counts. `WebContents` on chromium took 375.20 ms with gpp and 369.27 ms with rg. `EXPORT_SYMBOL` on linux took 85.55 ms with gpp and 85.49 ms with rg.
+
+the table below shows the largest relative changes from 1.2.0 in each direction. the [runner](README.md#one-worker-cli-comparison) used one cpu on a ryzen 7 pro 4750g with tmpfs for both input and output. each case used one warm-up and three timed runs in rotating order. inputs were 3,289,483,371 bytes of chromium text and 811,615,024 bytes of linux C and header files. the measurements include startup and writing output. the daemon and index were off. small changes can be timing noise.
+
+| tree | pattern | mode | 1.2.0 | 1.3.0 | rg | time saved |
+|---|---|---|---:|---:|---:|---:|
+| linux | `\p{Lu}\p{Ll}+ \p{Ll}+` | `-n` | 213.70 ms | 224.16 ms | 1331.40 ms | -4.9% |
+| chromium | `^\s*class\s+\w+` | `-c` | 435.69 ms | 456.59 ms | 459.93 ms | -4.8% |
+| chromium | `for \(.*;.*;.*\)` | `-n` | 474.26 ms | 452.67 ms | 586.15 ms | 4.6% |
+| linux | `[A-Z]{3,}_[0-9]+` | `-n` | 244.08 ms | 236.45 ms | 1502.35 ms | 3.1% |
+
 ## 1.2.0 against 1.1.0 and ripgrep
 
-on january 1, 2027, gpp 1.2.0 had a lower wall time in 17 of 22 searches against 1.1.0 and 22 of 22 against ripgrep 16.0.0. the three tools returned identical bytes and exit codes in the warm-up. the median change from 1.1.0 was small. [all 22 measurements](single-results.tsv) include wall and cpu time.
+on january 1, 2027, gpp 1.2.0 had a lower wall time in 17 of 22 searches against 1.1.0 and 22 of 22 against ripgrep 16.0.0. the three tools returned identical bytes and exit codes in the warm-up. the median change from 1.1.0 was small. [all 22 measurements](https://github.com/PoZorKino/greppp/blob/v1.2.0/tools/matcher-bench/single-results.tsv) include wall and cpu time.
 
 | mode | faster than 1.1.0 | faster than rg | median time saved vs 1.1.0 | median time saved vs rg |
 |---|---:|---:|---:|---:|

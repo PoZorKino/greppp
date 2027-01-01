@@ -89,50 +89,47 @@ without a daemon, `find` and `du` check for stale filename indexes after 30 seco
 
 ## benchmarks
 
-### 1.3.0
+on january 1, 2027 we compared the 1.3.0 and 1.2.0 releases from crates.io with ripgrep 16.0.0 on a ryzen 7 pro 4750g running linux. the daemon was off. the filesystem cache stayed warm. all times below are medians.
 
-[seven searches without an index](https://github.com/PoZorKino/greppp/blob/v1.3.0/tools/matcher-bench/README.md#plain-searches-since-120) took 19–39% less time than 1.2.0 on the linux kernel and chromium during 1.3.0 development. the median drop in cpu time was 22%. gpp took less time than ripgrep on 7 of 7 searches in this run.
+### without an index
 
-on chromium, [listing 523,000 files](https://github.com/PoZorKino/greppp/blob/v1.3.0/tools/matcher-bench/README.md#listing-files) with `gpp --files .` took 202 ms without an index and 39 ms with one. `rg --files .` took 277 ms. these are medians of ten runs with six workers and a warm filesystem cache.
+across [seven searches](https://github.com/PoZorKino/greppp/blob/main/tools/matcher-bench/README.md#plain-searches-since-120), 1.3.0 took **25.4% less time** and **22.0% less cpu time** than 1.2.0 at the median. it had a lower elapsed median than ripgrep in 7 of 7 cases. each tool ran nine times per query with six workers after a warm-up.
 
-the [raw matcher](https://github.com/PoZorKino/greppp/blob/v1.3.0/tools/matcher-bench/race-results.md) beat grep-regex in 228 of 228 cases on the same inputs as the 1.2.0 run. this test compares matching lines already in memory.
+### listing files
 
-### 1.2.0
+the [file listing test](https://github.com/PoZorKino/greppp/blob/main/tools/matcher-bench/README.md#listing-files) used `--files .`, six workers and ten runs. the paths matched after sorting on every pass.
 
-on the linux kernel tree, 1.2.0 cut the combined cache from **158.0 to 88.7 MiB** (44% smaller). the content index including metadata went from 150.7 to 86.4 MiB. the filename cache went from 7.30 to 2.34 MiB.
+| tree | files | gpp 1.2.0 plain | gpp 1.3.0 plain | rg | gpp 1.3.0 indexed |
+|---|---:|---:|---:|---:|---:|
+| linux | 97,291 | 93.64 ms | 36.66 ms | 47.12 ms | 7.10 ms |
+| chromium | 523,000 | 553.45 ms | 207.59 ms | 281.91 ms | 39.57 ms |
 
-| linux, three workers | 1.1.0 | 1.2.0 |
-|---|---:|---:|
-| full index, 97,286 files | 3.53 s | 2.31 s |
-| refresh with no edits | 229 ms | 56 ms |
-| `-c 'km(?:em)?_cache'` | 62.37 ms | 13.60 ms |
-| `-c '0x[0-9a-fA-F]{8}'` | 375.39 ms | 197.06 ms |
-| `--files` | 65.04 ms | 8.08 ms |
-| `find -n 5` | 7.86 ms | 2.85 ms |
-| `du -b` | 3.20 ms | 2.34 ms |
+### indexed and plain searches
 
-the same gpp binary searched each tree with an empty cache and with an existing index. all tools returned identical lines after sorting. for this comparison, gpp and rg used up to six workers.
+this run timed the same seven queries with grep, ripgrep and both search modes of gpp 1.3.0. all tools produced identical lines after sorting. times are medians of three runs after one warm-up with up to six workers. the index size includes metadata.
 
 | tree | build content index | refresh, no edits | index size |
 |---|---:|---:|---:|
-| linux | 1.26 s | 30.6 ms | 86.5 MiB |
-| chromium | 3.91 s | 188.5 ms | 289.0 MiB |
+| linux | 1.25 s | 30.1 ms | 86.5 MiB |
+| chromium | 3.94 s | 196.2 ms | 288.9 MiB |
 
 | tree | query | grep | rg | gpp plain | gpp indexed | speedup vs plain |
 |---|---|---:|---:|---:|---:|---:|
-| linux | `kmem_cache_alloc_node` | 1192.14 ms | 145.79 ms | 174.70 ms | 5.56 ms | 31.4× |
-| linux | `-w EXPORT_SYMBOL_GPL` | 1195.42 ms | 165.85 ms | 193.02 ms | 19.33 ms | 10.0× |
-| linux | `spin_lock_irqsave\(&.*->lock` | 1052.48 ms | 145.90 ms | 174.97 ms | 11.87 ms | 14.7× |
-| linux | `-i drm_atomic_helper_commit` | 2775.17 ms | 161.09 ms | 184.67 ms | 5.46 ms | 33.8× |
-| linux | `copy_from_user\|copy_to_user` | 1734.84 ms | 151.05 ms | 184.45 ms | 29.81 ms | 6.2× |
-| linux | `[0-9]{17}` | 2329.00 ms | 424.89 ms | 190.90 ms | 129.98 ms | 1.5× |
-| chromium | `RenderFrameHostImpl::GetProcess` | skipped | 712.51 ms | 849.29 ms | 18.19 ms | 46.7× |
+| linux | `kmem_cache_alloc_node` | 1178.70 ms | 139.77 ms | 137.61 ms | 6.02 ms | 22.9× |
+| linux | `-w EXPORT_SYMBOL_GPL` | 1197.41 ms | 151.76 ms | 139.28 ms | 18.71 ms | 7.4× |
+| linux | `spin_lock_irqsave\(&.*->lock` | 1075.92 ms | 146.80 ms | 138.74 ms | 12.62 ms | 11.0× |
+| linux | `-i drm_atomic_helper_commit` | 2742.03 ms | 159.33 ms | 146.93 ms | 5.55 ms | 26.5× |
+| linux | `copy_from_user\|copy_to_user` | 1770.37 ms | 149.85 ms | 138.28 ms | 28.52 ms | 4.8× |
+| linux | `[0-9]{17}` | 2296.04 ms | 404.02 ms | 150.32 ms | 129.89 ms | 1.2× |
+| chromium | `RenderFrameHostImpl::GetProcess` | skipped | 698.24 ms | 625.57 ms | 15.98 ms | 39.1× |
 
-`kmem_cache_alloc_node` narrowed the linux search to 261 files. `[0-9]{17}` still checked all 97,286 files. the index saved the directory walk in that case.
+the [three-worker benchmarks](https://github.com/PoZorKino/greppp/blob/main/tools/matcher-bench/README.md#compare-two-builds-on-linux) cover index builds, `find`, `du`, log searches and replacement previews. the six counts on the generated log took 0.05–0.86 ms longer than 1.2.0. [all benchmark commands and results](https://github.com/PoZorKino/greppp/blob/main/tools/matcher-bench/README.md)
 
-medians of three runs after a warm-up on a ryzen 7 pro 4750g (8 cores, 16 threads), linux, january 1, 2027. the daemon was off and the filesystem cache was warm. other work on the machine can affect small differences.
+### single files and the regex engine
 
-[commands and raw results](https://github.com/PoZorKino/greppp/tree/v1.2.0/tools/matcher-bench) · [large files without an index](https://github.com/PoZorKino/greppp/blob/v1.2.0/tools/matcher-bench/large-results.md) · [228 regex comparisons](https://github.com/PoZorKino/greppp/blob/v1.2.0/tools/matcher-bench/race-results.md)
+on [large files](https://github.com/PoZorKino/greppp/blob/main/tools/matcher-bench/large-results.md), 1.3.0 beat ripgrep in 20 of 22 cases and 1.2.0 in 10 of 22. these tests include startup and writing output on one worker. the median change from 1.2.0 was less than 1%.
+
+the [raw matcher](https://github.com/PoZorKino/greppp/blob/main/tools/matcher-bench/race-results.md) was faster than grep-regex in 228 of 228 cases, with a median speedup of 1.77×. both engines selected the same lines in every measured pass. this suite uses lines already in memory.
 
 ## limitations
 
