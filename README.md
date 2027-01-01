@@ -2,9 +2,11 @@
 
 # greppp
 
-indexed grep, file finder, and replace. `gpp` uses trigram index, so searches only read files that can match. output equals `rg -n` (verified by `tests/parity.sh`).
+**all versions before 1.2.0 are deprecated** (0.1.0, 0.2.0, 0.3.0, 0.4.0, 1.0.0, 1.0.1 and 1.1.0). upgrade to [1.2.0](https://github.com/PoZorKino/greppp/releases/tag/v1.2.0) or newer.
 
-first search runs a scan and indexes in the background. after indexing, daemon keeps it up to date (`GPP_NO_DAEMON=1` disables it). (`~` and `/` never being auto indexed).
+indexed grep, file finder and search-and-replace. `gpp` uses a trigram index to skip files that cannot match. `tests/parity.sh` checks search output against ripgrep.
+
+the first search scans files and starts indexing in the background. the daemon keeps the index up to date. `GPP_NO_DAEMON=1` disables the daemon. `gpp` never auto-indexes `~` or `/`.
 
 ```sh
 gpp 'sendRequest\(.*TL_'
@@ -46,7 +48,7 @@ windows builds with `cargo install` and uses the NTFS USN journal if available (
 | `gpp find <words>` | Everything-style filename search (`-E` whole index, `-t`, `-x`, `--size`, `--changed`, `-g`, `--regex`) |
 | `gpp du [dir]` | disk usage from the names index (`-d`, `--apparent`, `-n`) |
 | `gpp fsmonitor --install` | hook `git status` into the daemon |
-| `gpp index [dir]` | build or refresh index (`--full`, `--mem-mb`, `--hidden`, `--no-ignore`) |
+| `gpp index [dir]` | build or refresh index (`--full`, `--repack`, `--legacy`, `--mem-mb`, `--hidden`, `--no-ignore`) |
 | `gpp daemon [dir...]` | run watcher in foreground |
 | `gpp list` / `gpp forget [dir]` | show or delete indexes (`--all`) |
 
@@ -62,40 +64,62 @@ Greedy matches can grow as more input arrives. Plain output can print lines alre
 
 Search and indexing respect `.gitignore`, `.ignore` and `.rgignore`. The daemon refreshes the index when these rules change. Use `gpp index --no-ignore` to include ignored files.
 
-The index can filter on trigrams across mandatory repetitions. For example, `[0-9]+ms` needs at least one of `0ms` through `9ms`. Use `--stats` to see the query and candidate count. New indexes record empty skipped-file lists, so searches can skip scanning the file table. Existing indexes still work. Run `gpp index --full` to get that optimization immediately on an older text-only index.
+## indexing
+
+`--stats` shows the trigram query and how many files still need a search. the index can narrow down small optional groups like `km(?:em)?_cache`, class repeats like `[A-Z]+ms` and required text in positive lookarounds. the regex engine checks the final matches.
+
+on linux, indexing saves directory metadata. after downtime, `gpp index`, `--fresh` and daemon startup check known files for edits and list changed directories to discover new paths. editing a file can leave its directory timestamp unchanged, so file metadata checks still scale with the number of indexed files. changed ignore rules, missing checkpoints and unsupported layouts trigger a full walk.
+
+new indexes are compact by default. filename caches store a shared directory prefix for consecutive entries and pack common file sizes, allocation and timestamps. the content index chooses between delta bytes, bit-packed gaps and bitmaps for each trigram.
+
+`gpp index --repack .` converts the existing content and filename caches rooted at the current directory. it preserves their age and does not scan source files. use the absolute path for an offline root. stop any daemon watching that root before repacking.
+
+**greppp 1.1.0 cannot read the new formats.** this build reads older indexes. before downgrading, run `gpp index --repack --legacy .` at each index root with the new binary. `gpp index --legacy .` selects the old content format. set `GPP_LEGACY_CACHE=1` for legacy content and filename builds, including automatic refreshes. an explicit `--compact` overrides this setting for the index command.
 
 ## cpu usage
 
-automatic indexing and the daemon use two workers per pool by default and run at lower priority on unix. `GPP_THREADS=2` also limits foreground worker pools. `GPP_NO_DAEMON=1` disables daemon startup. a first search can still start a one-off index build.
+automatic indexing and the daemon use up to two workers per pool by default and run at lower priority on unix. on linux, greppp checks the ten-second cpu pressure average at startup and the daemon checks again every five seconds for directory walks. at 20% pressure it halves the worker budget, and at 50% it uses a quarter, rounded up.
+
+`GPP_THREADS=2` sets a fixed worker count per pool. `GPP_BACKGROUND_THREADS=1` overrides it for background work and automatic filename refreshes. `GPP_NO_DAEMON=1` disables daemon startup. a first search can still start a one-off index build.
 
 without a daemon, `find` and `du` check for stale filename indexes after 30 seconds. a subfolder query then scans just that folder and leaves the parent index alone. `--fresh` refreshes the whole index. `find -E` searches the whole index and refreshes it when stale.
 
 ## benchmarks
 
-16-core ryzen 7 4750G, nvme, linux.
+on the linux kernel tree, 1.2.0 cut the combined cache from **158.0 to 88.7 MiB** (44% smaller). the content index including metadata went from 150.7 to 86.4 MiB. the filename cache went from 7.30 to 2.34 MiB.
 
-linux kernel (97k files, 1.6 GB text; index 1.31 s warm, 151 MB):
+| linux, three workers | 1.1.0 | 1.2.0 |
+|---|---:|---:|
+| full index, 97,286 files | 3.53 s | 2.31 s |
+| refresh with no edits | 229 ms | 56 ms |
+| `-c 'km(?:em)?_cache'` | 62.37 ms | 13.60 ms |
+| `-c '0x[0-9a-fA-F]{8}'` | 375.39 ms | 197.06 ms |
+| `--files` | 65.04 ms | 8.08 ms |
+| `find -n 5` | 7.86 ms | 2.85 ms |
+| `du -b` | 3.20 ms | 2.34 ms |
 
-| query | grep | rg | gpp |
+the same gpp binary searched each tree with an empty cache and with an existing index. all tools returned identical lines after sorting. for this comparison, gpp and rg used up to six workers.
+
+| tree | build content index | refresh, no edits | index size |
 |---|---:|---:|---:|
-| `kmem_cache_alloc_node` (cold) | 17464 ms | 2010 ms | 147 ms |
-| `kmem_cache_alloc_node` (warm) | 1144 ms | 91 ms | 6 ms |
-| `-w EXPORT_SYMBOL_GPL` | 1094 ms | 92 ms | 11 ms |
-| `spin_lock_irqsave\(&.*->lock` | 999 ms | 94 ms | 9 ms |
-| `-i drm_atomic_helper_commit` | 2693 ms | 99 ms | 5 ms |
-| `copy_from_user\|copy_to_user` | 1663 ms | 93 ms | 21 ms |
+| linux | 1.26 s | 30.6 ms | 86.5 MiB |
+| chromium | 3.91 s | 188.5 ms | 289.0 MiB |
 
-other workloads:
+| tree | query | grep | rg | gpp plain | gpp indexed | speedup vs plain |
+|---|---|---:|---:|---:|---:|---:|
+| linux | `kmem_cache_alloc_node` | 1192.14 ms | 145.79 ms | 174.70 ms | 5.56 ms | 31.4× |
+| linux | `-w EXPORT_SYMBOL_GPL` | 1195.42 ms | 165.85 ms | 193.02 ms | 19.33 ms | 10.0× |
+| linux | `spin_lock_irqsave\(&.*->lock` | 1052.48 ms | 145.90 ms | 174.97 ms | 11.87 ms | 14.7× |
+| linux | `-i drm_atomic_helper_commit` | 2775.17 ms | 161.09 ms | 184.67 ms | 5.46 ms | 33.8× |
+| linux | `copy_from_user\|copy_to_user` | 1734.84 ms | 151.05 ms | 184.45 ms | 29.81 ms | 6.2× |
+| linux | `[0-9]{17}` | 2329.00 ms | 424.89 ms | 190.90 ms | 129.98 ms | 1.5× |
+| chromium | `RenderFrameHostImpl::GetProcess` | skipped | 712.51 ms | 849.29 ms | 18.19 ms | 46.7× |
 
-| task | baseline | gpp |
-|---|---|---|
-| chromium search (523k files, warm) | `rg` 437 ms | 13 ms |
-| kernel replace (28 files, 49 hits) | `rg -l \| xargs sed -i` 121 ms | 54 ms |
-| home `find config` (1.84M entries) | `find` 2377 ms, `fd` 207 ms | 19 ms |
-| home `du` (1.84M entries) | `du` 3018 ms | 109 ms |
-| `git status` in chromium (525k files) | 392 ms (untracked cache) | 278 ms |
+`kmem_cache_alloc_node` narrowed the linux search to 261 files. `[0-9]{17}` still checked all 97,286 files. the index saved the directory walk in that case.
 
-greppp runs on own regex engine (lazy DFA, pike VM, bitset backtracker, AVX2/SSE2 prefilters, Unicode 16). raw unindexed single-file benchmarks are in [tools/matcher-bench/large-results.md](tools/matcher-bench/large-results.md).
+medians of three runs after a warm-up on a ryzen 7 pro 4750g (8 cores, 16 threads), linux, january 1, 2027. the daemon was off and the filesystem cache was warm. other work on the machine can affect small differences.
+
+[commands and raw results](https://github.com/PoZorKino/greppp/tree/v1.2.0/tools/matcher-bench) · [large files without an index](https://github.com/PoZorKino/greppp/blob/v1.2.0/tools/matcher-bench/large-results.md) · [228 regex comparisons](https://github.com/PoZorKino/greppp/blob/v1.2.0/tools/matcher-bench/race-results.md)
 
 ## limitations
 
@@ -103,7 +127,7 @@ greppp runs on own regex engine (lazy DFA, pike VM, bitset backtracker, AVX2/SSE
 - big autogenerated files (e.g. 10MB header dumps) have basically every trigram so they are being shown up in almost every search
 - if linux's `fs.inotify.max_user_watches` limit being hit, daemon falls back to polling every 30s
 - on some distros there's already a `gpp` package, so the binary name collides
-- `-P` only does lookarounds + backrefs, and unicode script classes like `\p{Greek}` are not supported
+- `-P` supports a subset of PCRE, including lookarounds, numbered and named backreferences (`(?<word>\w+):\k<word>`), atomic groups, possessive repeats and `\h`, `\H`, `\v`, `\V`. unicode script classes like `\p{Greek}` are unsupported
 
 ## ai usage policy
 

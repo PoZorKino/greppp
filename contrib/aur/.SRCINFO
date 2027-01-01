@@ -1,5 +1,5 @@
 pkgbase = greppp-git
-	pkgdesc = grep with an index: same output as ripgrep, 10-100x faster on big repos
+	pkgdesc = Indexed code search, file lookup and regex replacement with a ripgrep-style CLI
 	pkgver = r7.2f0a2e1
 	pkgrel = 1
 	url = https://github.com/PoZorKino/greppp

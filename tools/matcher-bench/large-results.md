@@ -1,8 +1,21 @@
 # One large file, counts and numbered output
 
+## 1.2.0 against 1.1.0 and ripgrep
+
+on january 1, 2027, gpp 1.2.0 had a lower wall time in 17 of 22 searches against 1.1.0 and 22 of 22 against ripgrep 16.0.0. the three tools returned identical bytes and exit codes in the warm-up. the median change from 1.1.0 was small. [all 22 measurements](single-results.tsv) include wall and cpu time.
+
+| mode | faster than 1.1.0 | faster than rg | median time saved vs 1.1.0 | median time saved vs rg |
+|---|---:|---:|---:|---:|
+| count | 8/11 | 11/11 | 0.6% | 2.3% |
+| numbered output | 9/11 | 11/11 | 1.3% | 19.7% |
+
+the largest slowdown was printing 4,310,795 matching linux lines for `^\s*#define\s+\w+\s+0x[0-9a-f]+`. that went from 1,163 to 1,278 ms. counting `\p{Lu}\p{Ll}+ \p{Ll}+` took 184 ms, up from 174 ms.
+
+the [runner](README.md#one-worker-cli-comparison) used a single cpu on a ryzen 7 pro 4750g, rustc 1.101.0 and tmpfs for both input and output. it rotated program order for three timed runs per case and took the median. inputs were 3,289,483,371 bytes of chromium text and 811,615,024 bytes of linux C and header files. startup and writing results are included. no index or daemon was used. other activity can affect close results.
+
 ## Single-worker comparison against 87f038e and ripgrep
 
-The [22 measured cases](single-results.tsv) use five patterns on Chromium and six on Linux, each with `-c` and `-n`. The inputs are the same combined text files described below. Each tool returned identical output bytes and exit status on the warm-up. The [benchmark](README.md#one-worker-cli-comparison) rotates the three programs and records median wall and CPU milliseconds over three timed runs. Both gpp builds used one worker and the daemon was disabled. Inputs and outputs were on tmpfs on the Ryzen 7 PRO 4750G with ripgrep 16.0.0. Other workloads were active. Treat small differences as inconclusive, particularly the Chromium `WebContents` count at 600 vs 605 ms.
+The [22 measured cases](https://github.com/PoZorKino/greppp/blob/v1.1.0/tools/matcher-bench/single-results.tsv) use five patterns on Chromium and six on Linux, each with `-c` and `-n`. The inputs are the same combined text files described below. Each tool returned identical output bytes and exit status on the warm-up. The [benchmark](README.md#one-worker-cli-comparison) rotates the three programs and records median wall and CPU milliseconds over three timed runs. Both gpp builds used one worker and the daemon was disabled. Inputs and outputs were on tmpfs on the Ryzen 7 PRO 4750G with ripgrep 16.0.0. Other workloads were active. Treat small differences as inconclusive, particularly the Chromium `WebContents` count at 600 vs 605 ms.
 
 | Mode | Lower wall median vs 87f038e | Lower wall median vs rg | Median reduction vs 87f038e |
 |---|---:|---:|---:|

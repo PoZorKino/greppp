@@ -1,4 +1,8 @@
-# Raw matcher comparison
+# greppp benchmarks
+
+see the [1.2.0 indexed and plain searches](indexed-1.2.0.tsv), [index build and refresh times](build-1.2.0.tsv), [1.1.0 vs 1.2.0 workloads](workloads-1.2.0.tsv) and [single-file results](large-results.md). [run the indexed search comparison](#indexed-and-plain-searches) on linux.
+
+## Raw matcher comparison
 
 See [the combined 228-case run](race-results.md) for the latest full, VM and mixed measurements and [per-pattern timings](race-results.tsv).
 
@@ -25,7 +29,7 @@ The runner executes full and VM suites with three passes and six concurrent patt
 
 ## Individual measurements
 
-For single-worker and multithreaded counts (`-c`) and single-worker numbered output (`-n`) on a 774 MiB Linux source file, see [large-file results and reproduction](large-results.md). The [follow-up on Chromium and Linux](large-results.md#follow-up-on-chromium-and-linux) compares single-worker performance before and after the numbered output and anchored matching changes.
+For single-worker and multithreaded counts (`-c`) and single-worker numbered output (`-n`) on a 774 MiB Linux source file, see [large-file results and reproduction](large-results.md). The [latest run](single-results.tsv) compares 1.1.0, 1.2.0 and ripgrep on Chromium and Linux.
 
 Run this from the repository root with a path to a text file.
 
@@ -115,7 +119,7 @@ See [mixed benchmark results](wide-results.md) for remaining losses, compile tim
 
 ## One-worker CLI comparison
 
-See [recorded timings](single-results.tsv) for the run against `87f038e`. Save the earlier release binary as `target/gpp-before` before rebuilding. Generate the full Chromium text corpus and the 774 MiB Linux sample with the same generators used in the [large-file benchmarks](large-results.md).
+See [recorded timings](single-results.tsv) for 1.2.0 against 1.1.0 and ripgrep 16.0.0. Save the earlier release binary as `target/gpp-before` before rebuilding. Generate the full Chromium text corpus and the 774 MiB Linux sample with the same generators used in the [large-file benchmarks](large-results.md).
 
 ~~~sh
 cargo build --release --locked
@@ -127,3 +131,31 @@ python3 "$suite/single.py" --chromium target/chromium.txt --linux target/kernel.
 ~~~
 
 Each pattern runs with both `-c` and `-n`. One warm-up compares stdout byte for byte and checks exit statuses. Timed runs rotate program order and write to regular temporary files. The TSV reports median wall and child CPU time in milliseconds. Both gpp builds use one worker with the daemon disabled. Cache state and the filesystem used for input and temporary output can affect the measurements.
+
+## compare two builds on linux
+
+run from the repository root with a separate copy of the earlier binary. use a tree that stays still during the run.
+
+~~~sh
+python3 tools/matcher-bench/workloads.py --before /path/to/earlier/gpp --tree "$HOME/bench/linux" --workers 3 --runs 3
+~~~
+
+the [1.2.0 results](workloads-1.2.0.tsv) use each version’s default cache format. add `--compact` if both builds support bitmap indexes. each binary gets its own temporary index. the script uses a warm-up to check output and exit status, then alternates the running order. it reports median elapsed time, child CPU time and peak resident memory. the log search and replacement preview use a generated 19.8 MB file. the source tree is read-only throughout.
+
+the before columns use 1.1.0 and the after columns use 1.2.0. the three-worker run used cpus 1–3. the rss columns include the process footprint inherited from the python runner, which can hide differences for small processes.
+
+for the cache sizes in the main readme, each version started in a separate empty `GPP_INDEX_DIR` on the same linux checkout. after `gpp index --full .` and `gpp find --fresh -c`, the content index covered 97,286 files and the names cache had 103,783 entries. sizes sum regular file lengths, including metadata. 1.1.0 used 157,969,757 bytes for content and 7,653,663 for names. 1.2.0 used 90,584,417 and 2,452,442 bytes respectively.
+
+## indexed and plain searches
+
+run from the repository root with clean checkouts of [linux](https://github.com/torvalds/linux/tree/0c2bc7e77f8a46125d6da37a048612fe7dd4be24) and [chromium](https://github.com/chromium/chromium/tree/437456114573263c989fa4ca004f6849a62d40df).
+
+~~~sh
+cargo build --release --locked
+taskset -c 0-5 python3 tools/matcher-bench/indexed.py --linux "$HOME/bench/linux" \
+    --chromium "$HOME/bench/chromium" > target/indexed.tsv 2> target/build.tsv
+~~~
+
+the january 1, 2027 run used gpp 1.2.0, ripgrep 16.0.0 and GNU grep 3.12-modified on a ryzen 7 pro 4750g. gpp and ripgrep used six workers. grep ran only on linux. the daemon was off. the filesystem cache stayed warm. the [build timings](build-1.2.0.tsv) cover a full content index and a refresh with no changes. sizes include index metadata. each operation ran once to warm up and three more times for the median.
+
+the [search timings](indexed-1.2.0.tsv) include startup and reading numbered output through a pipe. the order rotates. the script compares sorted output lines on every pass. both gpp commands use the same binary and arguments. the plain scan uses a separate empty cache. the runner sets `HOME` to the checkout for its child processes so gpp skips automatic indexing during the plain scan.
