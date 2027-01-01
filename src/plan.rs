@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 const MAX_SET: usize = 64;
-const MAX_CLASS: u32 = 16;
+const MAX_CLASS: usize = 16;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Query {
@@ -19,7 +19,15 @@ type Set = BTreeSet<Vec<u8>>;
 
 enum Info {
     Exact(Set),
-    Match(Query),
+    // Both edges are guaranteed, but may overlap or have other bytes between
+    // them. Only join an edge to its neighbour outside this expression.
+    Split { prefix: Set, inner: Query, suffix: Set },
+}
+
+impl Info {
+    fn unknown(inner: Query) -> Self {
+        Self::Split { prefix: one(Vec::new()), inner, suffix: one(Vec::new()) }
+    }
 }
 
 pub fn plan(n: &Node) -> Query {
@@ -56,34 +64,50 @@ fn analyze(n: &Node) -> Info {
             Info::Exact(set)
         }
         Node::Class(r) => {
-            let mut n = 0u32;
-            for &(a, b) in r {
-                n += b - a + 1;
-                if n > MAX_CLASS {
-                    return Info::Match(Query::All);
-                }
-            }
             let mut set = Set::new();
             for &(a, b) in r {
+                // Each folded byte string represents at most two codepoints.
+                if b - a >= 2 * MAX_CLASS as u32 {
+                    return Info::unknown(Query::All);
+                }
                 for c in a..=b {
                     set.extend(char_bytes(c));
+                    if set.len() > MAX_CLASS {
+                        return Info::unknown(Query::All);
+                    }
                 }
             }
             Info::Exact(set)
         }
-        Node::Any { .. } | Node::Backref { .. } => Info::Match(Query::All),
+        Node::Any { .. } | Node::Backref { .. } => Info::unknown(Query::All),
         Node::Group { node, .. } | Node::Atomic(node) => analyze(node),
-        Node::Repeat { node, min, max, .. } => {
-            if *min == 0 {
-                Info::Match(Query::All)
-            } else if *min == 1 && *max == Some(1) {
-                analyze(node)
-            } else {
-                Info::Match(to_query(analyze(node)))
-            }
-        }
+        Node::Repeat { max: Some(0), .. } => Info::Exact(one(Vec::new())),
+        Node::Repeat { min: 0, .. } => Info::unknown(Query::All),
+        Node::Repeat { node, min, max, .. } => repeat(analyze(node), *min, *max),
         Node::Concat(subs) => concat(subs),
         Node::Alt(subs) => alternation(subs),
+    }
+}
+
+fn repeat(info: Info, min: u32, max: Option<u32>) -> Info {
+    let Info::Exact(unit) = info else { return info };
+    if max == Some(1) {
+        return Info::Exact(unit);
+    }
+    // Take enough mandatory copies for a trigram. Never enumerate an
+    // unbounded repeat or require that its first and last copies coincide.
+    let mut edge = unit.clone();
+    let mut copies = 1;
+    while copies < min && copies < 3 && edge.len() * unit.len() <= MAX_SET
+        && edge.iter().any(|s| s.len() < 3)
+    {
+        edge = cross(&edge, &unit);
+        copies += 1;
+    }
+    if max == Some(copies) {
+        Info::Exact(edge)
+    } else {
+        Info::Split { prefix: edge.clone(), inner: Query::All, suffix: edge }
     }
 }
 
@@ -101,29 +125,35 @@ fn cross(a: &Set, b: &Set) -> Set {
 
 fn concat(subs: &[Node]) -> Info {
     let mut cur = one(Vec::new());
+    let mut prefix = None;
     let mut parts = Vec::new();
+    let mut finish_run = |run: Set, parts: &mut Vec<Query>| {
+        if prefix.is_none() {
+            prefix = Some(run);
+        } else {
+            parts.push(exact_query(&run));
+        }
+    };
     for s in subs {
-        match analyze(s) {
-            Info::Exact(set) => {
-                if cur.len() * set.len() > MAX_SET {
-                    parts.push(exact_query(&cur));
-                    cur = set;
-                } else {
-                    cur = cross(&cur, &set);
-                }
-            }
-            Info::Match(q) => {
-                parts.push(exact_query(&cur));
-                parts.push(q);
-                cur = one(Vec::new());
-            }
+        let (next, split) = match analyze(s) {
+            Info::Exact(set) => (set, None),
+            Info::Split { prefix, inner, suffix } => (prefix, Some((inner, suffix))),
+        };
+        if cur.len() * next.len() > MAX_SET {
+            finish_run(cur, &mut parts);
+            cur = next;
+        } else {
+            cur = cross(&cur, &next);
+        }
+        if let Some((inner, suffix)) = split {
+            finish_run(cur, &mut parts);
+            parts.push(inner);
+            cur = suffix;
         }
     }
-    if parts.is_empty() {
-        Info::Exact(cur)
-    } else {
-        parts.push(exact_query(&cur));
-        Info::Match(Query::And(parts))
+    match prefix {
+        None => Info::Exact(cur),
+        Some(prefix) => Info::Split { prefix, inner: Query::And(parts), suffix: cur },
     }
 }
 
@@ -140,14 +170,20 @@ fn alternation(subs: &[Node]) -> Info {
         }
         Info::Exact(set)
     } else {
-        Info::Match(Query::Or(infos.into_iter().map(to_query).collect()))
+        Info::unknown(Query::Or(infos.into_iter().map(to_query).collect()))
     }
 }
 
 fn to_query(i: Info) -> Query {
     match i {
         Info::Exact(s) => exact_query(&s),
-        Info::Match(q) => q,
+        Info::Split { prefix, inner, suffix } => {
+            let mut parts = vec![exact_query(&prefix), inner];
+            if prefix != suffix {
+                parts.push(exact_query(&suffix));
+            }
+            Query::And(parts)
+        }
     }
 }
 
@@ -367,5 +403,44 @@ mod tests {
     #[test]
     fn small_class() {
         assert_eq!(p("ab[cd]", false), r#"("abc" | "abd")"#);
+    }
+
+    #[test]
+    fn mandatory_repeat_edges() {
+        assert_eq!(p(r"\b[0-9]+ms\b", false), p("[0-9]ms", false));
+        assert_eq!(p("[0-9]{2,5}dp", false), p("[0-9]dp", false));
+        assert_eq!(p("0x[0-9a-fA-F]{8}", false), p("0x[0-9a-f]", false));
+        assert_eq!(p("(?:[01]+)ms", false), p("[01]ms", false));
+        assert_eq!(p("x{3,}", false), p("xxx", false));
+        assert_eq!(p("x{2}y", false), p("xxy", false));
+        assert_eq!(p("x[ab]+y", false), "*");
+        assert_eq!(p("[0-9]*ms", false), "*");
+        assert_eq!(p("0x[0-9]?", false), "*");
+    }
+
+    #[test]
+    fn repeat_plans_keep_all_matches() {
+        fn allows(q: &Query, tris: &BTreeSet<u32>) -> bool {
+            match q {
+                Query::All => true,
+                Query::Tri(t) => tris.contains(t),
+                Query::And(qs) => qs.iter().all(|q| allows(q, tris)),
+                Query::Or(qs) => qs.iter().any(|q| allows(q, tris)),
+            }
+        }
+        for pat in [
+            "ab[ab]+ba", "ab(?:a|bb){1,3}ba", "a[ab]{2,}a", "a(?:ab|ba)+a",
+            "ab(?:a|)+ba", "(?:ab+)+ba", "(?:a+b){2,3}", "a[ab]*ba", "ab[ab]{0}ba",
+        ] {
+            let re = Regex::new(pat, Flags::default()).unwrap();
+            let q = plan(&re.ast);
+            for n in 1..512usize {
+                let s: Vec<u8> = (0..n.ilog2()).map(|i| b'a' + ((n >> i) & 1) as u8).collect();
+                if re.is_match(&s) {
+                    let tris = s.windows(3).map(trigram).collect();
+                    assert!(allows(&q, &tris), "{pat}: {q} rejected {:?}", String::from_utf8_lossy(&s));
+                }
+            }
+        }
     }
 }

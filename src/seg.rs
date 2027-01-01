@@ -208,15 +208,24 @@ pub fn write_encoded(path: &Path, docs: &[&Doc], chunks: impl IntoIterator<Item 
     let mut dir = Vec::new();
     let mut pos = 0u64;
     let mut total = 0u64;
+    let mut has_skip_list = false;
     for c in chunks {
         f.write_all(&c.blob)?;
         for (t, n, off) in c.dir {
+            has_skip_list |= t == SKIP_KEY;
             dir.extend_from_slice(&t.to_le_bytes());
             dir.extend_from_slice(&n.to_le_bytes());
             dir.extend_from_slice(&(pos + off).to_le_bytes());
         }
         pos += c.blob.len() as u64;
         total += c.postings;
+    }
+    // SKIP_KEY sorts last. An explicit empty list distinguishes an all-text
+    // segment from older GPPSEG02 writers that didn't index skipped documents.
+    if !has_skip_list {
+        dir.extend_from_slice(&SKIP_KEY.to_le_bytes());
+        dir.extend_from_slice(&0u32.to_le_bytes());
+        dir.extend_from_slice(&pos.to_le_bytes());
     }
     let dir_off = post_off + pos;
     f.write_all(&dir)?;
@@ -344,6 +353,18 @@ impl Segment {
         out
     }
 
+    pub fn skipped(&self) -> Vec<u32> {
+        if let Some((n, off)) = self.find(SKIP_KEY) {
+            let mut ids = Vec::with_capacity(n);
+            self.decode(n, off, &mut ids);
+            return ids;
+        }
+        // Legacy segments have no list. Read just the flags, not the paths.
+        (0..self.ndocs as u32)
+            .filter(|&id| self.u32_at(self.docs_off + id as usize * DOC_LEN + 24) == SKIPPED)
+            .collect()
+    }
+
     pub fn intersect_into(&self, tri: u32, acc: &mut Vec<u32>) {
         if acc.is_empty() {
             return;
@@ -409,5 +430,34 @@ impl Segment {
             prev += v;
             out.push(prev);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_and_legacy_skip_lists_are_distinct() {
+        let path = std::env::temp_dir().join(format!("gpp-skip-{}.gpp", std::process::id()));
+        let mut b = Builder::default();
+        b.add(Doc { path: "text".into(), size: 5, mtime: 0, flag: LIVE }, &[123]);
+        write_builders(&path, std::slice::from_mut(&mut b)).unwrap();
+        let seg = Segment::open(&path).unwrap();
+        assert_eq!(seg.find(SKIP_KEY).unwrap().0, 0);
+        assert!(seg.skipped().is_empty());
+        assert_eq!(seg.postings(123), vec![0]);
+        drop(seg);
+
+        b.add(Doc { path: "binary".into(), size: 7, mtime: 0, flag: SKIPPED }, &[]);
+        write_builders(&path, std::slice::from_mut(&mut b)).unwrap();
+        let mut seg = Segment::open(&path).unwrap();
+        assert_eq!(seg.skipped(), vec![1]);
+        // Hide the final directory entry to simulate a pre-skip-list index.
+        seg.ntri -= 1;
+        assert!(seg.find(SKIP_KEY).is_none());
+        assert_eq!(seg.skipped(), vec![1]);
+        drop(seg);
+        std::fs::remove_file(path).unwrap();
     }
 }

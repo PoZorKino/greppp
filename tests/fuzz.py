@@ -1,6 +1,38 @@
 import itertools, random, subprocess, os, sys
 G = os.environ.get("GPP") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "target", "release", "gpp")
 env = dict(os.environ, GPP_NO_DAEMON="1")
+
+# A finite subprocess.run(input=...) cannot tell whether gpp waits for EOF.
+def live_pipe(flags, expected, stop):
+    p = subprocess.Popen([G, "--no-config", *flags, "ERROR|WARN"], env=env,
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        p.stdin.write(b"ok\nERR")
+        p.stdin.flush()
+        p.stdin.write(b"OR\nnext\n")
+        p.stdin.flush()
+        if stop:
+            assert p.wait(timeout=5) == 0
+            assert p.stdout.read() == expected
+        else:
+            import select
+            assert select.select([p.stdout], [], [], 5)[0], "no output before EOF"
+            assert os.read(p.stdout.fileno(), 1024) == expected
+            assert p.poll() is None
+            out, err = p.communicate(b"WARN", timeout=5)
+            assert (out, err, p.returncode) == (b"4:WARN\n", b"", 0)
+    finally:
+        if p.poll() is None:
+            p.kill()
+        p.communicate()
+
+if os.name == "posix":
+    live_pipe(["-n"], b"2:ERROR\n", False)
+    live_pipe(["-q"], b"", True)
+    live_pipe(["-m1"], b"ERROR\n", True)
+    live_pipe(["-m1", "-C1"], b"ok\nERROR\nnext\n", True)
+    live_pipe(["-l"], b"<stdin>\n", True)
+
 random.seed(7)
 inputs = [b"foo\nbar\nbaz\n", b"foo\nbar", b"\n\nfoo\n\n", b"caf\xc3\xa9 foo\nx\n", b"aaa\nbbb\naaa\n", b"foo bar foo\nfoofoo\n", b"x\nfoo\nbar\nfoo\nbar\ny\n", b"", b"\n", b"a\r\nfoo\r\nb\r\n"]
 patterns = ["foo", "o", "x*", "^", "$", "^$", "o\\nb", "foo\\n", "\\nbar", "[a-z]+", "\\w+", "\\bfoo\\b", "(fo)(o)", "a|foo", ".", "(?s).", "é", "[^a]", "\\s"]

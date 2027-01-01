@@ -2,6 +2,9 @@ use crate::engine::Regex;
 use std::io::Read;
 use std::path::Path;
 
+mod stream;
+pub use stream::stream;
+
 #[derive(Clone)]
 #[cfg_attr(test, derive(Default))]
 pub struct Opts {
@@ -45,30 +48,20 @@ impl std::ops::Deref for Data {
     }
 }
 
-pub fn load(o: &Opts, path: Option<&Path>) -> Option<Data> {
-    let raw = match (path, &o.pre) {
-        (Some(p), Some(cmd)) => Data::Owned(std::process::Command::new(cmd).arg(p).stdin(std::process::Stdio::null()).output().ok()?.stdout),
-        (Some(p), None) => {
-            let f = std::fs::File::open(p).ok()?;
-            let len = f.metadata().ok()?.len() as usize;
-            if len >= 1 << 20 {
-                let m = unsafe { memmap2::Mmap::map(&f).ok()? };
-                #[cfg(unix)]
-                let _ = m.advise(memmap2::Advice::Sequential);
-                Data::Mapped(m)
-            } else if len == 0 {
-                let mut v = Vec::new();
-                (&f).read_to_end(&mut v).ok()?;
-                Data::Owned(v)
-            } else {
-                let mut v = Vec::with_capacity(len);
-                (&f).read_to_end(&mut v).ok()?;
-                Data::Owned(v)
-            }
-        }
-        (None, _) => {
-            let mut v = Vec::new();
-            std::io::stdin().lock().read_to_end(&mut v).ok()?;
+pub fn load(o: &Opts, path: &Path) -> Option<Data> {
+    let raw = if let Some(cmd) = &o.pre {
+        Data::Owned(std::process::Command::new(cmd).arg(path).stdin(std::process::Stdio::null()).output().ok()?.stdout)
+    } else {
+        let f = std::fs::File::open(path).ok()?;
+        let len = f.metadata().ok()?.len() as usize;
+        if len >= 1 << 20 {
+            let m = unsafe { memmap2::Mmap::map(&f).ok()? };
+            #[cfg(unix)]
+            let _ = m.advise(memmap2::Advice::Sequential);
+            Data::Mapped(m)
+        } else {
+            let mut v = Vec::with_capacity(len);
+            (&f).read_to_end(&mut v).ok()?;
             Data::Owned(v)
         }
     };
@@ -634,9 +627,12 @@ impl Printer<'_> {
     }
 
     fn line(&mut self, d: &[u8], ls: usize, le: usize, lineno: u64, is_match: bool) {
-        let line = &d[ls..le];
+        self.print_line(&d[ls..le], ls as u64, lineno, is_match);
+    }
+
+    fn print_line(&mut self, line: &[u8], offset: u64, lineno: u64, is_match: bool) {
         if self.o.json {
-            self.json_line(line, ls, lineno, is_match);
+            self.json_line(line, offset, lineno, is_match);
             return;
         }
         self.header();
@@ -663,7 +659,27 @@ impl Printer<'_> {
         self.out.push(b'\n');
     }
 
-    fn json_line(&mut self, line: &[u8], off: usize, lineno: u64, is_match: bool) {
+    fn json_begin(&mut self) {
+        self.out.extend_from_slice(b"{\"type\":\"begin\",\"data\":{");
+        if let Some(pth) = self.path {
+            self.out.extend_from_slice(b"\"path\":{\"text\":");
+            json_str(&mut self.out, pth);
+            self.out.push(b'}');
+        }
+        self.out.extend_from_slice(b"}}\n");
+    }
+
+    fn json_end(&mut self, bytes: u64, matched_lines: u64) {
+        self.out.extend_from_slice(b"{\"type\":\"end\",\"data\":{");
+        if let Some(pth) = self.path {
+            self.out.extend_from_slice(b"\"path\":{\"text\":");
+            json_str(&mut self.out, pth);
+            self.out.extend_from_slice(b"},");
+        }
+        self.out.extend_from_slice(format!("\"binary_offset\":null,\"stats\":{{\"searches\":1,\"searches_with_match\":1,\"bytes_searched\":{},\"matched_lines\":{}}}}}}}\n", bytes, matched_lines).as_bytes());
+    }
+
+    fn json_line(&mut self, line: &[u8], off: u64, lineno: u64, is_match: bool) {
         self.out.extend_from_slice(if is_match { b"{\"type\":\"match\",\"data\":{" } else { b"{\"type\":\"context\",\"data\":{" });
         if let Some(p) = self.path {
             self.out.extend_from_slice(b"\"path\":{\"text\":");
@@ -677,7 +693,7 @@ impl Printer<'_> {
         self.out.extend_from_slice(b"},\"line_number\":");
         push_u64(&mut self.out, lineno);
         self.out.extend_from_slice(b",\"absolute_offset\":");
-        push_u64(&mut self.out, off as u64);
+        push_u64(&mut self.out, off);
         self.out.extend_from_slice(b",\"submatches\":[");
         if is_match {
             let mut k = 0;
@@ -803,6 +819,21 @@ pub fn count_file(o: &Opts, re: &Regex, path: &Path) -> Option<u64> {
         return None;
     }
     Some(totals.into_iter().sum())
+}
+
+fn file_output(o: &Opts, path: Option<&[u8]>) -> Vec<u8> {
+    let mut out = Vec::new();
+    if let Some(pth) = path {
+        if o.color {
+            out.extend_from_slice(PATH.as_bytes());
+        }
+        out.extend_from_slice(pth);
+        if o.color {
+            out.extend_from_slice(RESET.as_bytes());
+        }
+        out.push(b'\n');
+    }
+    out
 }
 
 pub fn count_output(o: &Opts, path: Option<&[u8]>, n: u64) -> (Vec<u8>, bool) {
@@ -1103,18 +1134,7 @@ pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8
             if !hit || o.quiet {
                 return (Vec::new(), hit);
             }
-            let mut out = Vec::new();
-            if let Some(pth) = path {
-                if o.color {
-                    out.extend_from_slice(PATH.as_bytes());
-                }
-                out.extend_from_slice(pth);
-                if o.color {
-                    out.extend_from_slice(RESET.as_bytes());
-                }
-                out.push(b'\n');
-            }
-            return (out, true);
+            return (file_output(o, path), true);
         }
     }
     let count_only = o.count && !o.multiline && !o.quiet && !o.files_only && !o.json;
@@ -1163,17 +1183,7 @@ pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8
     }
     let mut p = Printer { o, re, path, out: Vec::new(), header_done: false };
     if o.files_only {
-        if let Some(pth) = path {
-            if o.color {
-                p.out.extend_from_slice(PATH.as_bytes());
-            }
-            p.out.extend_from_slice(pth);
-            if o.color {
-                p.out.extend_from_slice(RESET.as_bytes());
-            }
-            p.out.push(b'\n');
-        }
-        return (p.out, hit);
+        return (file_output(o, path), hit);
     }
     if o.count {
         let n = if o.multiline && !o.invert {
@@ -1200,13 +1210,7 @@ pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8
         if !hit {
             return (Vec::new(), false);
         }
-        p.out.extend_from_slice(b"{\"type\":\"begin\",\"data\":{");
-        if let Some(pth) = path {
-            p.out.extend_from_slice(b"\"path\":{\"text\":");
-            json_str(&mut p.out, pth);
-            p.out.push(b'}');
-        }
-        p.out.extend_from_slice(b"}}\n");
+        p.json_begin();
     }
     let mut lineno = 1u64;
     let mut counted_to = 0usize;
@@ -1279,13 +1283,7 @@ pub fn search(o: &Opts, re: &Regex, data: &[u8], path: Option<&[u8]>) -> (Vec<u8
         printed_to = Some(at);
     }
     if o.json {
-        p.out.extend_from_slice(b"{\"type\":\"end\",\"data\":{");
-        if let Some(pth) = path {
-            p.out.extend_from_slice(b"\"path\":{\"text\":");
-            json_str(&mut p.out, pth);
-            p.out.extend_from_slice(b"},");
-        }
-        p.out.extend_from_slice(format!("\"binary_offset\":null,\"stats\":{{\"searches\":1,\"searches_with_match\":1,\"bytes_searched\":{},\"matched_lines\":{}}}}}}}\n", d.len(), matched_lines).as_bytes());
+        p.json_end(d.len() as u64, matched_lines as u64);
     }
     (p.out, hit)
 }

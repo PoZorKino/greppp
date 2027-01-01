@@ -72,6 +72,16 @@ printf 'KMEM_CACHE\nspin_lock\n' > folded/b
 $G index folded >/dev/null 2>&1 || exit 1
 same "indexed folded alternatives" "$G -in 'kmem_cache|spin_lock' folded | sort" "rg -in 'kmem_cache|spin_lock' folded | sort"
 
+mkdir repeats
+printf '9ms\n123ms\n0xf012ABcd\n' > repeats/a
+printf '9 minutes\nms\n0x\n' > repeats/b
+printf 'x\0009ms\n' > repeats/bin
+$G index repeats >/dev/null 2>&1 || exit 1
+same "repeat suffix uses index" "$G --stats '[0-9]+ms' repeats 2>&1 >/dev/null | awk '/^cands/{print \$2}'" "echo 1"
+same "repeat prefix uses index" "$G --stats '0x[0-9A-Fa-f]{8}' repeats 2>&1 >/dev/null | awk '/^cands/{print \$2}'" "echo 1"
+same "indexed repeat with binary text" "$G -an '[0-9]+ms' repeats | sort" "rg -an '[0-9]+ms' repeats | sort"
+same "indexed repeat replace" "$G replace '[0-9]+ms' time repeats >/dev/null && cat repeats/a" "printf 'time\ntime\n0xf012ABcd\n'"
+
 same "continued word boundary" "printf 'foofoo foo\n' | $G -r '<\$1>' '\\b(foo)'" "printf '<foo>foo <foo>\n'"
 same "continued non-boundary" "printf 'afoofoo\n' | $G -o '\\Bfoo'" "printf 'foo\nfoo\n'"
 same "continued line anchor" "printf 'aaa\n' | $G -o '^a'" "printf 'a\n'"

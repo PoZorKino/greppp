@@ -513,6 +513,7 @@ impl Store {
         }
 
         let mut tris: Vec<u32> = self.segs.iter().flat_map(|s| (0..s.ntri).map(move |i| s.trigram_at(i))).collect();
+        tris.push(seg::SKIP_KEY);
         tris.sort_unstable();
         tris.dedup();
         let segs = &self.segs;
@@ -521,6 +522,13 @@ impl Store {
             let mut cur: Vec<usize> = segs.iter().map(|s| s.lower_bound(ts[0])).collect();
             let mut raw = Vec::new();
             seg::encode_lists(ts.iter().map(|&t| {
+                if t == seg::SKIP_KEY {
+                    // Some source segments may predate the skipped-file list.
+                    let ids = docs.iter().enumerate()
+                        .filter_map(|(id, d)| (d.flag == seg::SKIPPED).then_some(id as u32))
+                        .collect();
+                    return (t, ids);
+                }
                 let mut v = Vec::new();
                 for (si, s) in segs.iter().enumerate() {
                     let c = &mut cur[si];

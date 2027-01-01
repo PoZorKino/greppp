@@ -64,7 +64,6 @@ fn opts(a: &SearchArgs) -> Result<Opts> {
 enum Src<'a> {
     File(&'a Path),
     Explicit(&'a Path),
-    Stdin,
 }
 
 pub(crate) struct Filter {
@@ -155,22 +154,10 @@ impl Out {
                 }
             }
         }
-        let (data, shown) = match src {
-            Src::Stdin => (grep::load(&self.o, None), None),
-            Src::File(full) | Src::Explicit(full) => {
-                let shown = match &self.cwd {
-                    Some(c) => full.strip_prefix(c).unwrap_or(full),
-                    None => full,
-                };
-                (grep::load(&self.o, Some(full)), Some(shown))
-            }
-        };
-        let Some(data) = data else { return };
-        let name: Option<&[u8]> = match shown.map(|p| p.as_os_str().as_encoded_bytes()) {
-            None if self.o.files_only => Some(b"<stdin>"),
-            n if self.o.files_only || self.o.json || self.names => n,
-            _ => None,
-        };
+        let (Src::File(full) | Src::Explicit(full)) = src;
+        let Some(data) = grep::load(&self.o, full) else { return };
+        let shown = self.cwd.as_ref().and_then(|c| full.strip_prefix(c).ok()).unwrap_or(full);
+        let name = (self.o.files_only || self.o.json || self.names).then(|| shown.as_os_str().as_encoded_bytes());
         let opts;
         let o = &self.o;
         let o = if matches!(src, Src::Explicit(_)) && o.count && !o.quiet && !o.files_only
@@ -290,22 +277,27 @@ fn join(parts: &[String], fixed: bool) -> String {
 
 fn go(args: &SearchArgs, query: Query, m: Regex, stdin_used: bool) -> Result<i32> {
     let t0 = Instant::now();
-    let use_stdin = args.paths.is_empty() && !stdin_used && stdin_readable();
-    let single = use_stdin || args.paths.len() == 1 && args.paths[0].is_file();
+    let o = opts(args)?;
+    if !stdin_used && ((args.paths.is_empty() && stdin_readable())
+        || (args.paths.len() == 1 && args.paths[0] == Path::new("-"))) {
+        let name = (o.files_only || o.json || (args.with_filename && !args.no_filename)).then_some(&b"<stdin>"[..]);
+        let result = grep::stream(&o, &m, name, std::io::stdin().lock(), std::io::stdout().lock());
+        return match result {
+            Ok(hit) => Ok(if hit { 0 } else { 1 }),
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(0),
+            Err(e) => Err(e.into()),
+        };
+    }
+    let single = args.paths.len() == 1 && args.paths[0].is_file();
     let out = Out {
         names: if args.no_filename { false } else { args.with_filename || !single },
-        o: opts(args)?,
+        o,
         sort: args.sort.clone().filter(|s| s != "none"),
         cwd: std::env::current_dir().ok().and_then(|c| crate::store::canon(&c).ok()),
         hits: AtomicUsize::new(0),
         printed: AtomicBool::new(false),
         lock: Mutex::new(()),
     };
-
-    if use_stdin {
-        out.search(&m, Src::Stdin);
-        return Ok(code(&out));
-    }
 
     let paths = if args.paths.is_empty() { vec![PathBuf::from(".")] } else { args.paths.clone() };
     for p in &paths {
@@ -466,27 +458,23 @@ pub(crate) fn indexed_candidates(st: &Store, query: &Query, target: &Path, inclu
     let mut shadow: HashSet<&str> = HashSet::new();
     for si in (0..st.segs.len()).rev() {
         let seg = &st.segs[si];
-        let ids = match eval(query, seg) {
-            Some(v) => v,
-            None => (0..seg.ndocs as u32).collect(),
-        };
-        for id in ids {
+        let mut consider = |id, live: bool| {
             let d = seg.doc(id);
-            if d.flag == LIVE && !shadow.contains(d.path) && in_sub(d.path) {
+            let skipped = d.flag == crate::seg::SKIPPED && (include_binary || d.size > st.cfg.max_filesize);
+            if ((live && d.flag == LIVE) || skipped) && !shadow.contains(d.path) && in_sub(d.path) {
                 cands.push(st.cfg.root.join(d.path));
             }
-        }
-        let listed = seg.postings(crate::seg::SKIP_KEY);
-        let ids: Box<dyn Iterator<Item = u32>> =
-            if listed.is_empty() { Box::new(0..seg.ndocs as u32) } else { Box::new(listed.into_iter()) };
-        for id in ids {
-            let d = seg.doc(id);
-            if d.flag == crate::seg::SKIPPED
-                && (include_binary || d.size > st.cfg.max_filesize)
-                && !shadow.contains(d.path)
-                && in_sub(d.path)
-            {
-                cands.push(st.cfg.root.join(d.path));
+        };
+        if let Some(ids) = eval(query, seg) {
+            for id in ids {
+                consider(id, true);
+            }
+            for id in seg.skipped() {
+                consider(id, false);
+            }
+        } else {
+            for id in 0..seg.ndocs as u32 {
+                consider(id, true);
             }
         }
         if si > 0 {
